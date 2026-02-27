@@ -51,10 +51,24 @@ const handleScrape = async (query: string) => {
   }
 
   const url = `https://www.amazon.ca/s?k=${encodeURIComponent(trimmedQuery)}`
+  
+  // THE FIX: Aggressive Human Spoofing Headers
   const response = await fetch(url, {
     method: "GET",
-    credentials: "omit",
-    redirect: "follow"
+    credentials: "include", // Use the browser's cookies to prove you are human
+    headers: {
+      "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+      "Accept-Language": "en-US,en;q=0.9",
+      "Cache-Control": "max-age=0",
+      "Sec-Ch-Ua": '"Chromium";v="122", "Not(A:Brand";v="24", "Google Chrome";v="122"',
+      "Sec-Ch-Ua-Mobile": "?0",
+      "Sec-Ch-Ua-Platform": '"macOS"',
+      "Sec-Fetch-Dest": "document",
+      "Sec-Fetch-Mode": "navigate",
+      "Sec-Fetch-Site": "same-origin",
+      "Sec-Fetch-User": "?1",
+      "Upgrade-Insecure-Requests": "1"
+    }
   })
 
   if (!response.ok) {
@@ -62,6 +76,14 @@ const handleScrape = async (query: string) => {
   }
 
   const html = await response.text()
+  console.log("RAW HTML SNIPPET:", html.substring(0, 1500));
+  
+  // Quick debugging log so you can see if Amazon still sent a CAPTCHA
+  if (html.includes("To discuss automated access to Amazon data please contact")) {
+     console.error("🚨 AMAZON CAPTCHA TRIGGERED IN BACKGROUND WORKER");
+     throw new Error("Amazon blocked the request with a CAPTCHA.");
+  }
+
   const results = parseAmazonSearchHtml(html)
 
   if (results.length === 0) {
