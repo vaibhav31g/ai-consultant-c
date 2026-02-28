@@ -6,23 +6,15 @@ import type {
   ScrapeSuccessPageMessage
 } from "~/lib/message-types"
 import { isStartScrapePageMessage } from "~/lib/message-types"
+import { parseAmazonSearchHtml } from "~/lib/amazon-parser" // <-- ADDED IMPORT
 
 export const config: PlasmoCSConfig = {
-  // Inject only into your app pages. Add your production domain when ready.
-  matches: [
-    "http://localhost:3000/*"
-    // "https://your-production-domain.com/*"
-  ],
+  matches: ["http://localhost:3000/*"],
   all_frames: false,
   run_at: "document_start"
 }
 
-// Content script bridge:
-// Page (Next.js) -> window.postMessage -> Content Script -> chrome.runtime.sendMessage
-// -> Background Worker -> scrape + parse -> Content Script -> window.postMessage -> Page
-
 window.addEventListener("message", (event: MessageEvent) => {
-  // Ignore messages from iframes/other contexts. We only trust the same window.
   if (event.source !== window) {
     return
   }
@@ -45,9 +37,19 @@ const forwardScrapeRequest = async (query: string) => {
       throw new Error(response.error)
     }
 
+    // --- THE PARSER SHIFT IS HERE ---
+    // The background script just handed us raw HTML. 
+    // We parse it here in the browser where DOMParser exists!
+    const rawHtml = response.data as unknown as string;
+    const parsedData = parseAmazonSearchHtml(rawHtml);
+
+    if (parsedData.length === 0) {
+       throw new Error("No Amazon products could be parsed from the raw HTML.");
+    }
+
     const successPayload: ScrapeSuccessPageMessage = {
       type: "SCRAPE_SUCCESS",
-      data: response.data
+      data: parsedData // Hand the clean, extracted JSON to Next.js
     }
 
     window.postMessage(successPayload, window.location.origin)

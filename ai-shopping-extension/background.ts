@@ -1,4 +1,3 @@
-import { parseAmazonSearchHtml } from "~/lib/amazon-parser"
 import type {
   BackgroundScrapeRequest,
   BackgroundScrapeResponse
@@ -7,9 +6,8 @@ import { isStartScrapePageMessage } from "~/lib/message-types"
 
 // Background service worker:
 // - receives a scrape command from the content script
-// - fetches Amazon search HTML with native fetch()
-// - parses the top product cards
-// - returns structured JSON to the content script
+// - fetches Amazon search HTML with native fetch() & human headers
+// - returns RAW HTML to the content script
 
 chrome.runtime.onMessage.addListener(
   (
@@ -22,23 +20,19 @@ chrome.runtime.onMessage.addListener(
     }
 
     void handleScrape(message.query)
-      .then((data) => {
+      .then((htmlData) => {
         sendResponse({
           ok: true,
-          data
+          data: htmlData as any // Passing string instead of array, ignoring type for the bridge
         })
       })
       .catch((error: unknown) => {
-        const message =
-          error instanceof Error ? error.message : "Unknown scraping error"
-
         sendResponse({
           ok: false,
-          error: message
+          error: error instanceof Error ? error.message : "Unknown scraping error"
         })
       })
 
-    // Tell Chrome we will reply asynchronously after fetch() completes.
     return true
   }
 )
@@ -52,12 +46,11 @@ const handleScrape = async (query: string) => {
 
   const url = `https://www.amazon.ca/s?k=${encodeURIComponent(trimmedQuery)}`
   
-  // THE FIX: Aggressive Human Spoofing Headers
   const response = await fetch(url, {
     method: "GET",
-    credentials: "include", // Use the browser's cookies to prove you are human
+    credentials: "include", 
     headers: {
-      "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+      "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
       "Accept-Language": "en-US,en;q=0.9",
       "Cache-Control": "max-age=0",
       "Sec-Ch-Ua": '"Chromium";v="122", "Not(A:Brand";v="24", "Google Chrome";v="122"',
@@ -66,7 +59,6 @@ const handleScrape = async (query: string) => {
       "Sec-Fetch-Dest": "document",
       "Sec-Fetch-Mode": "navigate",
       "Sec-Fetch-Site": "same-origin",
-      "Sec-Fetch-User": "?1",
       "Upgrade-Insecure-Requests": "1"
     }
   })
@@ -76,19 +68,11 @@ const handleScrape = async (query: string) => {
   }
 
   const html = await response.text()
-  console.log("RAW HTML SNIPPET:", html.substring(0, 1500));
-  
-  // Quick debugging log so you can see if Amazon still sent a CAPTCHA
+
   if (html.includes("To discuss automated access to Amazon data please contact")) {
-     console.error("🚨 AMAZON CAPTCHA TRIGGERED IN BACKGROUND WORKER");
      throw new Error("Amazon blocked the request with a CAPTCHA.");
   }
 
-  const results = parseAmazonSearchHtml(html)
-
-  if (results.length === 0) {
-    throw new Error("No Amazon products could be parsed from the response")
-  }
-
-  return results
+  // We DO NOT parse here anymore. We return the raw string.
+  return html
 }
