@@ -5,21 +5,25 @@ import type { AmazonScrapeResult } from "~/lib/message-types"
 // 1) DOMParser path (cleaner and easier to maintain when available)
 // 2) Regex fallback for environments where DOMParser is missing in the worker
 // Both paths normalize output to a small stable shape.
+// We scrape a full page of results; the Next.js app / AI picks the best 3.
 
-const MAX_RESULTS = 3
+/** Max items per page (Amazon typically shows ~48). Cap to avoid runaway parsing. */
+const PAGE_SIZE = 48
 
 export const parseAmazonSearchHtml = (html: string): AmazonScrapeResult[] => {
   const domResults = parseWithDomParser(html)
 
-  if (domResults.length >= MAX_RESULTS) {
-    return domResults.slice(0, MAX_RESULTS)
+  if (domResults.length > 0) {
+    // DOM got results; only use regex to fill gaps if we have few
+    const regexResults =
+      domResults.length < PAGE_SIZE ? parseWithRegex(html) : []
+    const merged = dedupeByAsin([...domResults, ...regexResults])
+    return merged.slice(0, PAGE_SIZE)
   }
 
-  // Fill gaps with regex parsing if the DOM parser path misses some cards.
+  // No DOM results; rely on regex for the full page
   const regexResults = parseWithRegex(html)
-  const merged = dedupeByAsin([...domResults, ...regexResults])
-
-  return merged.slice(0, MAX_RESULTS)
+  return dedupeByAsin(regexResults).slice(0, PAGE_SIZE)
 }
 
 const parseWithDomParser = (html: string): AmazonScrapeResult[] => {
@@ -81,7 +85,7 @@ const parseWithDomParser = (html: string): AmazonScrapeResult[] => {
         url
       })
 
-      if (parsed.length >= MAX_RESULTS) {
+      if (parsed.length >= PAGE_SIZE) {
         break
       }
     }
@@ -102,7 +106,7 @@ const parseWithRegex = (html: string): AmazonScrapeResult[] => {
 
   let match: RegExpExecArray | null
 
-  while ((match = cardRegex.exec(html)) && results.length < MAX_RESULTS) {
+  while ((match = cardRegex.exec(html)) && results.length < PAGE_SIZE) {
     const asin = (match[1] || "").toUpperCase()
     const block = match[0]
 
