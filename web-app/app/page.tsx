@@ -1,6 +1,7 @@
 "use client";
 
 import { FormEvent, useEffect, useEffectEvent, useRef, useState } from "react";
+import ReactMarkdown from "react-markdown";
 
 type AmazonScrapeResult = {
   asin: string;
@@ -296,8 +297,31 @@ export default function Home() {
                   <p className="mb-2 text-[11px] font-semibold tracking-[0.14em] text-slate-300 uppercase">
                     {message.role === "user" ? "You" : "Consultant"}
                   </p>
-                  <div className="whitespace-pre-wrap text-sm leading-6">
-                    {message.content || (
+                  <div className="text-sm leading-6 [&_a]:text-cyan-300 [&_a]:underline [&_a]:hover:text-cyan-200 [&_a]:break-all">
+                    {message.content ? (
+                      message.role === "assistant" ? (
+                        <ReactMarkdown
+                          components={{
+                            a: ({ href, children }) => (
+                              <a
+                                href={href}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                              >
+                                {children}
+                              </a>
+                            ),
+                          }}
+                        >
+                          {message.content.replace(
+                            /\[View on Amazon\]\s*:?\s*\(\s*(https:\/\/amazon\.ca\/dp\/[A-Z0-9]+)\s*\)/g,
+                            "[View on Amazon]($1)",
+                          )}
+                        </ReactMarkdown>
+                      ) : (
+                        <span className="whitespace-pre-wrap">{message.content}</span>
+                      )
+                    ) : (
                       <span className="inline-flex items-center gap-2 text-slate-400">
                         <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-cyan-300" />
                         Drafting recommendation...

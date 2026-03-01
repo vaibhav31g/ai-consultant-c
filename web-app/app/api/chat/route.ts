@@ -74,13 +74,13 @@ export async function POST(request: Request) {
       system: [
         "You are a brutally honest tech consultant.",
         "Be concise, practical, and decisive.",
-        "Analyze the provided scraped Amazon JSON and pick ONE best option for the user's request.",
+        "Analyze the provided scraped Amazon JSON and pick Three best options for the user's request.",
         "If all options are bad fits, say so plainly and choose the least-bad option.",
         "Use markdown output only.",
         "Do not invent specs that are not present in the scraped data.",
         "Do not output raw source URLs from the scraped JSON.",
-        "You must include exactly one affiliate link line for the recommended product using this exact format (replace {ASIN} only):",
-        "[View on Amazon]   -    (https://amazon.ca/dp/{ASIN}?tag=vaibhavtech-20)",
+        "Find the price of the product.",
+        "You must include exactly one affiliate link line for the recommended product. Use this EXACT format with no space or colon between the bracket and parenthesis (replace {ASIN} only): [View on Amazon](https://amazon.ca/dp/{ASIN})",
       ].join(" "),
       prompt: [
         `User query: ${sanitizedQuery}`,
@@ -91,9 +91,9 @@ export async function POST(request: Request) {
         "Output requirements:",
         "- Keep it concise (roughly 6-12 lines).",
         "- Start with a clear recommendation headline.",
-        "- Mention why it wins (price/value/fit) using only available data.",
+        "- Mention why it wins (price/value/fit) using only available data. Also menyion the price of the product in the output.",
         "- Mention one caveat.",
-        "- Include the exact affiliate link line with the selected ASIN.",
+        "- Include exactly one line in this form (no space or colon between ] and (): [View on Amazon](https://amazon.ca/dp/{ASIN}) with the chosen product's ASIN.",
       ].join("\n"),
     });
 
