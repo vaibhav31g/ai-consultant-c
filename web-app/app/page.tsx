@@ -42,8 +42,7 @@ type SystemState = {
 };
 
 type AssistantTurnApiResponse = {
-  intent: "SEARCH" | "CHAT";
-  readiness: "NOT_READY" | "READY_NEEDS_PERMISSION" | "READY_AUTO";
+  intent: "INTENT_SEARCH" | "INTENT_INTERVIEW" | "INTENT_ANALYZE";
   shouldStartSearch: boolean;
   assistantMessage: string;
   updatedSystemState: SystemState;
@@ -143,10 +142,9 @@ const isAssistantTurnApiResponse = (
   const candidate = value as Partial<AssistantTurnApiResponse>;
 
   return (
-    (candidate.intent === "SEARCH" || candidate.intent === "CHAT") &&
-    (candidate.readiness === "NOT_READY" ||
-      candidate.readiness === "READY_NEEDS_PERMISSION" ||
-      candidate.readiness === "READY_AUTO") &&
+    (candidate.intent === "INTENT_SEARCH" ||
+      candidate.intent === "INTENT_INTERVIEW" ||
+      candidate.intent === "INTENT_ANALYZE") &&
     typeof candidate.shouldStartSearch === "boolean" &&
     typeof candidate.assistantMessage === "string" &&
     isSystemState(candidate.updatedSystemState) &&
@@ -182,6 +180,51 @@ const toApiMessageHistory = (history: ChatMessage[]) =>
     content: message.content,
   }));
 
+const extractAmazonAsins = (content: string): string[] => {
+  const regex = /https:\/\/amazon\.ca\/dp\/([A-Z0-9]{10})/gi;
+  const matches: string[] = [];
+  const seen = new Set<string>();
+  let match = regex.exec(content);
+
+  while (match) {
+    const asin = match[1].toUpperCase();
+
+    if (!seen.has(asin)) {
+      seen.add(asin);
+      matches.push(asin);
+    }
+
+    match = regex.exec(content);
+  }
+
+  return matches;
+};
+
+const selectRecommendedProducts = (
+  assistantContent: string,
+  scrapedData: AmazonScrapeResult[],
+): AmazonScrapeResult[] => {
+  const byAsin = new Map(scrapedData.map((item) => [item.asin.toUpperCase(), item]));
+  const asins = extractAmazonAsins(assistantContent);
+  const recommended: AmazonScrapeResult[] = [];
+
+  for (const asin of asins) {
+    const product = byAsin.get(asin);
+    if (product) {
+      recommended.push(product);
+    }
+    if (recommended.length === 3) {
+      break;
+    }
+  }
+
+  if (recommended.length > 0) {
+    return recommended;
+  }
+
+  return scrapedData.slice(0, 3);
+};
+
 export default function Home() {
   const [query, setQuery] = useState("");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -192,6 +235,9 @@ export default function Home() {
   const [isConsulting, setIsConsulting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [lastScrapedItems, setLastScrapedItems] = useState<AmazonScrapeResult[] | null>(null);
+  const [lastRecommendedItems, setLastRecommendedItems] = useState<AmazonScrapeResult[] | null>(
+    null,
+  );
 
   const pendingQueryRef = useRef<string | null>(null);
   const scrollAnchorRef = useRef<HTMLDivElement | null>(null);
@@ -221,7 +267,7 @@ export default function Home() {
     scrapedData: AmazonScrapeResult[],
     assistantMessageId: string,
     messageHistory: ChatMessage[],
-  ) => {
+  ): Promise<string> => {
     const response = await fetch("/api/chat", {
       method: "POST",
       headers: {
@@ -243,8 +289,9 @@ export default function Home() {
 
     if (!response.body) {
       const fullText = await response.text();
-      replaceAssistantMessage(assistantMessageId, fullText.trim());
-      return;
+      const normalized = fullText.trim();
+      replaceAssistantMessage(assistantMessageId, normalized);
+      return normalized;
     }
 
     const reader = response.body.getReader();
@@ -263,15 +310,15 @@ export default function Home() {
     }
 
     streamedText += decoder.decode();
-    replaceAssistantMessage(
-      assistantMessageId,
-      streamedText.trim() || "No recommendation returned.",
-    );
+    const normalized = streamedText.trim() || "No recommendation returned.";
+    replaceAssistantMessage(assistantMessageId, normalized);
+    return normalized;
   };
 
   const requestAssistantTurn = async (
     userMessage: string,
     messageHistory: ChatMessage[],
+    candidateProducts: AmazonScrapeResult[],
   ): Promise<AssistantTurnApiResponse> => {
     const response = await fetch("/api/assistant-turn", {
       method: "POST",
@@ -280,6 +327,7 @@ export default function Home() {
         userMessage,
         recentMessages: toApiMessageHistory(messageHistory),
         systemState: systemStateRef.current,
+        candidateProducts,
       }),
     });
 
@@ -336,6 +384,43 @@ export default function Home() {
     return trimmed;
   };
 
+  const requestAnalyzeResponse = async (
+    userQuery: string,
+    products: AmazonScrapeResult[],
+    messageHistory: ChatMessage[],
+  ): Promise<string> => {
+    const response = await fetch("/api/analyze", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        query: userQuery,
+        products,
+        messages: toApiMessageHistory(messageHistory),
+        systemState: systemStateRef.current,
+      }),
+    });
+
+    const payload = await safeParseJson(response);
+
+    if (!response.ok) {
+      throw new Error(readErrorMessage(payload, "Failed to analyze compared products."));
+    }
+
+    const analysis =
+      payload &&
+      typeof payload === "object" &&
+      "analysis" in payload &&
+      typeof (payload as { analysis: unknown }).analysis === "string"
+        ? (payload as { analysis: string }).analysis.trim()
+        : "";
+
+    if (!analysis) {
+      throw new Error("Analyze API returned an empty response.");
+    }
+
+    return analysis;
+  };
+
   const handleScrapeSuccess = useEffectEvent(async (scrapedData: AmazonScrapeResult[]) => {
     const currentQuery = pendingQueryRef.current;
 
@@ -364,12 +449,19 @@ export default function Home() {
         ...messages,
         { id: assistantMessageId, role: "assistant" as const, content: "" },
       ];
-      await requestConsultantResponse(
+      const recommendationText = await requestConsultantResponse(
         currentQuery,
         scrapedData,
         assistantMessageId,
         messagesAtScrapeTime,
       );
+      const recommendedProducts = selectRecommendedProducts(
+        recommendationText,
+        scrapedData,
+      );
+      if (recommendedProducts.length > 0) {
+        setLastRecommendedItems(recommendedProducts);
+      }
     } catch (requestError) {
       const message =
         requestError instanceof Error
@@ -390,7 +482,6 @@ export default function Home() {
     activeAssistantMessageIdRef.current = null;
     setIsScraping(false);
     setIsConsulting(false);
-    setLastScrapedItems(null);
     setError(extensionError);
   });
 
@@ -427,7 +518,6 @@ export default function Home() {
     }
 
     setError(null);
-    setLastScrapedItems(null);
     const userTurn: ChatMessage = {
       id: makeId(),
       role: "user",
@@ -439,9 +529,56 @@ export default function Home() {
     setIsThinking(true);
 
     try {
-      const turn = await requestAssistantTurn(userMessage, historyWithUser);
+      const candidateProductsForAnalyze = (
+        lastRecommendedItems && lastRecommendedItems.length > 0
+          ? lastRecommendedItems
+          : lastScrapedItems ?? []
+      ).slice(0, 3);
+
+      const turn = await requestAssistantTurn(
+        userMessage,
+        historyWithUser,
+        candidateProductsForAnalyze,
+      );
       setSystemState(turn.updatedSystemState);
       systemStateRef.current = turn.updatedSystemState;
+
+      if (turn.intent === "INTENT_ANALYZE") {
+        if (candidateProductsForAnalyze.length === 0) {
+          const fallbackMessage =
+            turn.assistantMessage.trim() ||
+            "I need products on the table before I can compare them. Give me budget, CPU, and GPU or screen preference so I can pull options.";
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: makeId(),
+              role: "assistant",
+              content: fallbackMessage,
+            },
+          ]);
+          pendingQueryRef.current = null;
+          return;
+        }
+
+        const assistantMessageId = makeId();
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: assistantMessageId,
+            role: "assistant",
+            content: "",
+          },
+        ]);
+
+        const analysis = await requestAnalyzeResponse(
+          userMessage,
+          candidateProductsForAnalyze,
+          historyWithUser,
+        );
+        replaceAssistantMessage(assistantMessageId, analysis);
+        pendingQueryRef.current = null;
+        return;
+      }
 
       let historyAfterAssistant = historyWithUser;
       const assistantReply = turn.assistantMessage.trim();
@@ -456,7 +593,7 @@ export default function Home() {
         setMessages(historyAfterAssistant);
       }
 
-      if (!turn.shouldStartSearch) {
+      if (turn.intent !== "INTENT_SEARCH" || !turn.shouldStartSearch) {
         pendingQueryRef.current = null;
         return;
       }
@@ -569,7 +706,7 @@ export default function Home() {
                     ) : (
                       <span className="inline-flex items-center gap-2 text-slate-400">
                         <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-cyan-300" />
-                        Drafting recommendation...
+                        Thinking...
                       </span>
                     )}
                   </div>

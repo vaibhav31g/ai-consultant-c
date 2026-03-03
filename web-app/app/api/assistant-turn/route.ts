@@ -1,12 +1,18 @@
 import { google } from "@ai-sdk/google";
 import { generateText } from "ai";
 
-type TurnIntent = "SEARCH" | "CHAT";
-type SearchReadiness = "NOT_READY" | "READY_NEEDS_PERMISSION" | "READY_AUTO";
+type TurnIntent = "INTENT_SEARCH" | "INTENT_INTERVIEW" | "INTENT_ANALYZE";
 
 type ChatMessage = {
   role: "user" | "assistant";
   content: string;
+};
+
+type AmazonScrapeResult = {
+  asin: string;
+  title: string;
+  price: string;
+  url: string;
 };
 
 type SystemState = {
@@ -28,16 +34,18 @@ type AssistantTurnRequestBody = {
   userMessage: string;
   recentMessages?: ChatMessage[];
   systemState?: Partial<SystemState>;
+  candidateProducts?: AmazonScrapeResult[];
 };
 
 type AssistantTurnResponse = {
   intent: TurnIntent;
-  readiness: SearchReadiness;
   shouldStartSearch: boolean;
   assistantMessage: string;
   updatedSystemState: SystemState;
   queryForKeywords: string | null;
 };
+
+type MissingField = "budget" | "cpu" | "gpu_or_screen";
 
 const DEFAULT_SYSTEM_STATE: SystemState = {
   budget: null,
@@ -54,30 +62,34 @@ const DEFAULT_SYSTEM_STATE: SystemState = {
   extras: [],
 };
 
+const ANALYZE_REQUEST_PATTERN =
+  /\b(compare|comparison|which (?:is|one is|one's|one) better|which (?:is|one is|one) best|versus|vs\.?|between these|between them|of these|among these|first one|second one|third one|tell me more about the (?:first|second|third)|rank them|pick a winner)\b/i;
 const SEARCH_REQUEST_PATTERN =
-  /\b(find|search|look for|show me|recommend|buy|get me|shop|options|compare)\b/i;
-const SEARCH_CONFIRMATION_PATTERN =
-  /^(yes|yeah|yep|sure|go ahead|do it|start|start search|run it|please do)$/i;
-const SEARCH_PERMISSION_PROMPT_PATTERN =
-  /(want me to start|should i start|ready to search|start the search|run the search)/i;
+  /\b(find|search|look for|show me|recommend|buy|get me|shop|options|need a|need an|i need|i want)\b/i;
+const EXPLICIT_SEARCH_PATTERN =
+  /\b(search|start search|look for it|look it up|find it now|go search|run search|scrape|start scraping)\b/i;
+const PRODUCT_PATTERN =
+  /\b(laptop|notebook|monitor|tv|keyboard|mouse|earbuds?|headphones?|tablet|phone|ssd|router|printer|camera|speaker|microphone|gpu|graphics card|cpu|pc|desktop)\b/i;
+const SPEC_SIGNAL_PATTERN =
+  /\b(ryzen|intel|core i[3579]|rtx|gtx|oled|mini-?led|ips|32gb|16gb|64gb|1tb|2tb|ssd|inch|inches|budget|under \$?\d{2,5}|\$?\d{2,5})\b/i;
+const CASUAL_PATTERN = /^\s*(thanks|thank you|thx|cool|ok|okay|got it|sounds good|nice)\s*[.!]?\s*$/i;
 
 const ORCHESTRATOR_SYSTEM_PROMPT = [
-  "You are the conversation orchestrator for a shopping assistant.",
+  "You are the intent router and profile updater for a shopping assistant.",
   "Output STRICT JSON only. No markdown, no commentary.",
-  "You must classify intent and decide whether to trigger product search.",
-  "Always update the preference state using the current user message and prior state.",
-  "Keep previously known preferences unless the user clearly changes them.",
-  'Return this exact JSON shape: {"intent":"SEARCH|CHAT","readiness":"NOT_READY|READY_NEEDS_PERMISSION|READY_AUTO","shouldStartSearch":boolean,"assistantMessage":"string","updatedSystemState":{"budget":string|null,"screen":string|null,"ram":string|null,"size":string|null,"storage":string|null,"productType":string|null,"useCase":string|null,"brand":string|null,"gpu":string|null,"cpu":string|null,"os":string|null,"extras":string[]},"queryForKeywords":string|null}.',
-  "Rules:",
-  "- intent=SEARCH only when user is asking to find/shop/recommend products now OR confirms starting search.",
-  "- intent=CHAT for casual conversation, follow-ups, thanks, or non-search refinement.",
-  "- For SEARCH: readiness=NOT_READY if key details are missing; ask exactly one clarifying question.",
-  "- For SEARCH: readiness=READY_NEEDS_PERMISSION if enough detail exists but user did not clearly ask to start now.",
-  "- For SEARCH: readiness=READY_AUTO only when user explicitly asks to start search now, or confirms 'yes/go ahead'.",
-  "- shouldStartSearch must be true only for readiness=READY_AUTO.",
-  "- queryForKeywords must be non-null only when shouldStartSearch=true.",
-  "- queryForKeywords should be concise and built from updatedSystemState (product + important specs + constraints).",
-  "- assistantMessage should be natural and concise. Never mention internal logic or JSON fields.",
+  "Always update the profile state from the user's latest message.",
+  "Return this exact JSON shape:",
+  '{"intent":"INTENT_SEARCH|INTENT_INTERVIEW|INTENT_ANALYZE","assistantMessage":"string","updatedSystemState":{"budget":string|null,"screen":string|null,"ram":string|null,"size":string|null,"storage":string|null,"productType":string|null,"useCase":string|null,"brand":string|null,"gpu":string|null,"cpu":string|null,"os":string|null,"extras":string[]},"queryForKeywords":string|null}.',
+  "Classification rules:",
+  "- INTENT_SEARCH: user provided new specs or constraints to find products.",
+  "- INTENT_INTERVIEW: user wants a product but still lacks key specs.",
+  "- INTENT_ANALYZE: user asks to compare/evaluate products already in context.",
+  "Behavior rules:",
+  "- Never ask permission to start search when specs are clear.",
+  "- If the user explicitly asks to search now, trigger INTENT_SEARCH using known profile data.",
+  "- For INTENT_INTERVIEW, ask one targeted question for one missing field only.",
+  "- For INTENT_SEARCH, build queryForKeywords from profile + latest message.",
+  "- For INTENT_ANALYZE, assistantMessage should be a short transition only.",
 ].join(" ");
 
 const toOptionalTrimmedString = (value: unknown): string | null => {
@@ -113,7 +125,7 @@ const normalizeExtras = (value: unknown, fallback: string[] = []): string[] => {
     unique.add(trimmed);
   }
 
-  return [...unique].slice(0, 10);
+  return [...unique].slice(0, 12);
 };
 
 const mergeSystemState = (base: SystemState, patch: unknown): SystemState => {
@@ -137,9 +149,7 @@ const mergeSystemState = (base: SystemState, patch: unknown): SystemState => {
   };
 
   const extras =
-    "extras" in raw
-      ? normalizeExtras(raw.extras, base.extras)
-      : [...base.extras];
+    "extras" in raw ? normalizeExtras(raw.extras, base.extras) : [...base.extras];
 
   return {
     budget: pickField("budget"),
@@ -163,6 +173,20 @@ const isChatMessage = (value: unknown): value is ChatMessage =>
   ((value as ChatMessage).role === "user" ||
     (value as ChatMessage).role === "assistant") &&
   typeof (value as ChatMessage).content === "string";
+
+const isAmazonScrapeResult = (value: unknown): value is AmazonScrapeResult => {
+  if (!value || typeof value !== "object") {
+    return false;
+  }
+
+  const candidate = value as Partial<AmazonScrapeResult>;
+  return (
+    typeof candidate.asin === "string" &&
+    typeof candidate.title === "string" &&
+    typeof candidate.price === "string" &&
+    typeof candidate.url === "string"
+  );
+};
 
 const isValidBody = (value: unknown): value is AssistantTurnRequestBody => {
   if (!value || typeof value !== "object") {
@@ -189,6 +213,14 @@ const isValidBody = (value: unknown): value is AssistantTurnRequestBody => {
   if (
     candidate.systemState !== undefined &&
     (candidate.systemState === null || typeof candidate.systemState !== "object")
+  ) {
+    return false;
+  }
+
+  if (
+    candidate.candidateProducts !== undefined &&
+    (!Array.isArray(candidate.candidateProducts) ||
+      !candidate.candidateProducts.every(isAmazonScrapeResult))
   ) {
     return false;
   }
@@ -223,39 +255,52 @@ const parseJsonObject = (text: string): unknown | null => {
   }
 };
 
-const getLastAssistantMessage = (messages: ChatMessage[]): string => {
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index];
+const hasProfileField = (value: string | null): boolean =>
+  typeof value === "string" && value.trim().length > 0;
 
-    if (message.role === "assistant") {
-      return message.content;
-    }
+const hasAnyConstraint = (state: SystemState): boolean =>
+  hasProfileField(state.budget) ||
+  hasProfileField(state.cpu) ||
+  hasProfileField(state.gpu) ||
+  hasProfileField(state.screen) ||
+  hasProfileField(state.ram) ||
+  hasProfileField(state.storage) ||
+  hasProfileField(state.size) ||
+  hasProfileField(state.useCase) ||
+  hasProfileField(state.brand) ||
+  hasProfileField(state.os) ||
+  state.extras.length > 0;
+
+const getMissingProfileFields = (state: SystemState): MissingField[] => {
+  const missing: MissingField[] = [];
+
+  if (!hasProfileField(state.budget)) {
+    missing.push("budget");
   }
 
-  return "";
+  if (!hasProfileField(state.cpu)) {
+    missing.push("cpu");
+  }
+
+  if (!hasProfileField(state.gpu) && !hasProfileField(state.screen)) {
+    missing.push("gpu_or_screen");
+  }
+
+  return missing;
 };
 
-const hasEnoughDetailToSearch = (state: SystemState, message: string): boolean => {
-  const productHint =
-    state.productType !== null ||
-    /\b(laptop|notebook|monitor|tv|keyboard|mouse|earbuds?|headphones?|tablet|phone|ssd|router|printer|camera|speaker|microphone|gpu|graphics card|cpu|pc|desktop)\b/i.test(
-      message,
-    );
+const buildTargetedQuestion = (missingField: MissingField, state: SystemState): string => {
+  const product = hasProfileField(state.productType) ? state.productType : "device";
 
-  const hasConstraint =
-    state.budget !== null ||
-    state.ram !== null ||
-    state.storage !== null ||
-    state.screen !== null ||
-    state.size !== null ||
-    state.gpu !== null ||
-    state.cpu !== null ||
-    state.os !== null ||
-    state.useCase !== null ||
-    state.brand !== null ||
-    state.extras.length > 0;
+  if (missingField === "budget") {
+    return `What's your max budget for this ${product}?`;
+  }
 
-  return productHint && hasConstraint;
+  if (missingField === "cpu") {
+    return `What CPU tier do you want for this ${product} (for example i7/Ryzen 7 or better)?`;
+  }
+
+  return `Do you care more about GPU power or display quality for this ${product}, and what's your minimum (for example RTX 4070 or OLED)?`;
 };
 
 const buildQueryFromState = (state: SystemState, userMessage: string): string => {
@@ -263,12 +308,12 @@ const buildQueryFromState = (state: SystemState, userMessage: string): string =>
 
   if (state.productType) parts.push(state.productType);
   if (state.useCase) parts.push(state.useCase);
+  if (state.cpu) parts.push(state.cpu);
+  if (state.gpu) parts.push(state.gpu);
   if (state.screen) parts.push(state.screen);
   if (state.ram) parts.push(state.ram);
   if (state.storage) parts.push(state.storage);
   if (state.size) parts.push(state.size);
-  if (state.gpu) parts.push(state.gpu);
-  if (state.cpu) parts.push(state.cpu);
   if (state.os) parts.push(state.os);
   if (state.brand) parts.push(state.brand);
   if (state.budget) {
@@ -285,62 +330,42 @@ const buildQueryFromState = (state: SystemState, userMessage: string): string =>
   return query || userMessage.trim();
 };
 
-const inferIntent = (userMessage: string, recentMessages: ChatMessage[]): TurnIntent => {
-  if (SEARCH_REQUEST_PATTERN.test(userMessage)) {
-    return "SEARCH";
+const inferIntent = ({
+  userMessage,
+  hasProductsInContext,
+}: {
+  userMessage: string;
+  hasProductsInContext: boolean;
+}): TurnIntent => {
+  if (hasProductsInContext && ANALYZE_REQUEST_PATTERN.test(userMessage)) {
+    return "INTENT_ANALYZE";
   }
 
-  const lastAssistantMessage = getLastAssistantMessage(recentMessages);
-  const looksLikeConfirmation = SEARCH_CONFIRMATION_PATTERN.test(userMessage.trim());
-  const permissionWasAsked = SEARCH_PERMISSION_PROMPT_PATTERN.test(lastAssistantMessage);
-
-  if (looksLikeConfirmation && permissionWasAsked) {
-    return "SEARCH";
+  if (SEARCH_REQUEST_PATTERN.test(userMessage) || PRODUCT_PATTERN.test(userMessage)) {
+    return "INTENT_SEARCH";
   }
 
-  return "CHAT";
-};
-
-const ensureAssistantMessage = (
-  intent: TurnIntent,
-  readiness: SearchReadiness,
-  rawAssistantMessage: string,
-): string => {
-  if (rawAssistantMessage.trim()) {
-    return rawAssistantMessage.trim();
-  }
-
-  if (intent === "CHAT") {
-    return "Makes sense. Share a few more preferences and I can tighten the shortlist.";
-  }
-
-  if (readiness === "NOT_READY") {
-    return "What product should I search for first (for example laptop, monitor, or headphones)?";
-  }
-
-  if (readiness === "READY_NEEDS_PERMISSION") {
-    return "I have enough detail to run the Amazon search. Want me to start now?";
-  }
-
-  return "Perfect. Starting the search now.";
+  return "INTENT_INTERVIEW";
 };
 
 const coerceModelDecision = ({
   raw,
   userMessage,
-  recentMessages,
   currentState,
+  hasProductsInContext,
 }: {
   raw: unknown;
   userMessage: string;
-  recentMessages: ChatMessage[];
   currentState: SystemState;
+  hasProductsInContext: boolean;
 }): AssistantTurnResponse => {
   const parsed = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
 
-  const inferredIntent = inferIntent(userMessage, recentMessages);
-  const intent: TurnIntent =
-    parsed.intent === "SEARCH" || parsed.intent === "CHAT"
+  const inferredIntent = inferIntent({ userMessage, hasProductsInContext });
+  let intent: TurnIntent =
+    parsed.intent === "INTENT_SEARCH" ||
+    parsed.intent === "INTENT_INTERVIEW" ||
+    parsed.intent === "INTENT_ANALYZE"
       ? parsed.intent
       : inferredIntent;
 
@@ -349,84 +374,102 @@ const coerceModelDecision = ({
     parsed.updatedSystemState ?? null,
   );
 
-  const enoughDetail = hasEnoughDetailToSearch(updatedSystemState, userMessage);
-  const explicitlyStartSearch = inferredIntent === "SEARCH";
-
-  let readiness: SearchReadiness =
-    parsed.readiness === "NOT_READY" ||
-    parsed.readiness === "READY_NEEDS_PERMISSION" ||
-    parsed.readiness === "READY_AUTO"
-      ? parsed.readiness
-      : "NOT_READY";
-
-  let shouldStartSearch =
-    typeof parsed.shouldStartSearch === "boolean" ? parsed.shouldStartSearch : false;
-
-  let assistantMessage =
-    typeof parsed.assistantMessage === "string" ? parsed.assistantMessage : "";
-
-  let queryForKeywords =
+  const missingFields = getMissingProfileFields(updatedSystemState);
+  const profileComplete = missingFields.length === 0;
+  const isCasualMessage = CASUAL_PATTERN.test(userMessage.trim());
+  const hasSearchSignal =
+    SEARCH_REQUEST_PATTERN.test(userMessage) ||
+    PRODUCT_PATTERN.test(userMessage) ||
+    SPEC_SIGNAL_PATTERN.test(userMessage);
+  const explicitlyAskedToSearch = EXPLICIT_SEARCH_PATTERN.test(userMessage);
+  const hasProductContext =
+    hasProfileField(updatedSystemState.productType) || PRODUCT_PATTERN.test(userMessage);
+  const queryForKeywordsRaw =
     typeof parsed.queryForKeywords === "string" && parsed.queryForKeywords.trim()
       ? parsed.queryForKeywords.trim()
       : null;
+  const assistantMessage =
+    typeof parsed.assistantMessage === "string" ? parsed.assistantMessage.trim() : "";
 
-  if (intent === "CHAT") {
-    readiness = "NOT_READY";
-    shouldStartSearch = false;
-    queryForKeywords = null;
-    assistantMessage = ensureAssistantMessage(intent, readiness, assistantMessage);
+  if (hasProductsInContext && ANALYZE_REQUEST_PATTERN.test(userMessage)) {
+    intent = "INTENT_ANALYZE";
+  }
+
+  if (intent === "INTENT_ANALYZE") {
+    if (!hasProductsInContext) {
+      return {
+        intent: "INTENT_INTERVIEW",
+        shouldStartSearch: false,
+        assistantMessage:
+          "I can do the head-to-head once we have products on the table. Give me your budget, CPU target, and GPU or screen priority so I can pull contenders.",
+        updatedSystemState,
+        queryForKeywords: null,
+      };
+    }
 
     return {
       intent,
-      readiness,
-      shouldStartSearch,
-      assistantMessage,
+      shouldStartSearch: false,
+      assistantMessage: assistantMessage || "Here is the deal.",
       updatedSystemState,
-      queryForKeywords,
+      queryForKeywords: null,
     };
   }
 
-  if (!enoughDetail) {
-    readiness = "NOT_READY";
-    shouldStartSearch = false;
-    queryForKeywords = null;
-    assistantMessage = ensureAssistantMessage(intent, readiness, assistantMessage);
-
+  if (explicitlyAskedToSearch && hasProductContext && hasAnyConstraint(updatedSystemState)) {
     return {
-      intent,
-      readiness,
-      shouldStartSearch,
-      assistantMessage,
+      intent: "INTENT_SEARCH",
+      shouldStartSearch: true,
+      assistantMessage: assistantMessage || "Starting the scrape with your current specs.",
       updatedSystemState,
-      queryForKeywords,
+      queryForKeywords:
+        queryForKeywordsRaw || buildQueryFromState(updatedSystemState, userMessage),
     };
   }
 
-  if (readiness !== "READY_AUTO" && readiness !== "READY_NEEDS_PERMISSION") {
-    readiness = explicitlyStartSearch ? "READY_AUTO" : "READY_NEEDS_PERMISSION";
+  if (profileComplete && !isCasualMessage && (intent === "INTENT_SEARCH" || hasSearchSignal)) {
+    return {
+      intent: "INTENT_SEARCH",
+      shouldStartSearch: true,
+      assistantMessage: assistantMessage || "Specs are clear. Pulling the best options now.",
+      updatedSystemState,
+      queryForKeywords:
+        queryForKeywordsRaw || buildQueryFromState(updatedSystemState, userMessage),
+    };
   }
 
-  if (readiness === "READY_AUTO") {
-    shouldStartSearch = true;
-  } else {
-    shouldStartSearch = false;
+  if (profileComplete) {
+    return {
+      intent: "INTENT_INTERVIEW",
+      shouldStartSearch: false,
+      assistantMessage:
+        assistantMessage ||
+        "I have your profile locked in. If you want a fresh pull, add any new spec and I will run it.",
+      updatedSystemState,
+      queryForKeywords: null,
+    };
   }
 
-  if (shouldStartSearch) {
-    queryForKeywords = queryForKeywords || buildQueryFromState(updatedSystemState, userMessage);
-  } else {
-    queryForKeywords = null;
+  if (isCasualMessage && !SEARCH_REQUEST_PATTERN.test(userMessage)) {
+    return {
+      intent: "INTENT_INTERVIEW",
+      shouldStartSearch: false,
+      assistantMessage:
+        assistantMessage ||
+        "Anytime. When you're ready, send your budget, CPU target, and GPU or screen preference.",
+      updatedSystemState,
+      queryForKeywords: null,
+    };
   }
 
-  assistantMessage = ensureAssistantMessage(intent, readiness, assistantMessage);
+  const targetedQuestion = buildTargetedQuestion(missingFields[0], updatedSystemState);
 
   return {
-    intent,
-    readiness,
-    shouldStartSearch,
-    assistantMessage,
+    intent: "INTENT_INTERVIEW",
+    shouldStartSearch: false,
+    assistantMessage: targetedQuestion,
     updatedSystemState,
-    queryForKeywords,
+    queryForKeywords: null,
   };
 };
 
@@ -445,7 +488,7 @@ export async function POST(request: Request) {
       return Response.json(
         {
           error:
-            "Invalid body. Expected { userMessage: string, recentMessages?: ChatMessage[], systemState?: object }.",
+            "Invalid body. Expected { userMessage: string, recentMessages?: ChatMessage[], systemState?: object, candidateProducts?: AmazonScrapeResult[] }.",
         },
         { status: 400 },
       );
@@ -453,6 +496,8 @@ export async function POST(request: Request) {
 
     const userMessage = body.userMessage.trim();
     const recentMessages = (body.recentMessages ?? []).slice(-10);
+    const candidateProducts = body.candidateProducts ?? [];
+    const hasProductsInContext = candidateProducts.length > 0;
     const currentState = mergeSystemState(DEFAULT_SYSTEM_STATE, body.systemState ?? null);
 
     const { text } = await generateText({
@@ -460,11 +505,19 @@ export async function POST(request: Request) {
       temperature: 0.1,
       system: ORCHESTRATOR_SYSTEM_PROMPT,
       prompt: [
-        `Current system state:\n${JSON.stringify(currentState, null, 2)}`,
+        `Current profile:\n${JSON.stringify(currentState, null, 2)}`,
         "",
         "Recent conversation:",
         recentMessages.length > 0
           ? recentMessages.map((m) => `${m.role}: ${m.content}`).join("\n")
+          : "(none)",
+        "",
+        "Products already in context:",
+        hasProductsInContext
+          ? candidateProducts
+              .slice(0, 3)
+              .map((p) => `- ${p.title} (${p.asin}) ${p.price}`)
+              .join("\n")
           : "(none)",
         "",
         `Current user message:\n${userMessage}`,
@@ -475,8 +528,8 @@ export async function POST(request: Request) {
     const decision = coerceModelDecision({
       raw: parsed,
       userMessage,
-      recentMessages,
       currentState,
+      hasProductsInContext,
     });
 
     return Response.json(decision);
