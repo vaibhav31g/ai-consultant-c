@@ -70,6 +70,7 @@ const isScrapeErrorMessage = (value: unknown): value is ScrapeErrorPageMessage =
 export default function Home() {
   const [query, setQuery] = useState("");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [isExtractingKeywords, setIsExtractingKeywords] = useState(false);
   const [isScraping, setIsScraping] = useState(false);
   const [isConsulting, setIsConsulting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -79,11 +80,11 @@ export default function Home() {
   const scrollAnchorRef = useRef<HTMLDivElement | null>(null);
   const activeAssistantMessageIdRef = useRef<string | null>(null);
 
-  const isBusy = isScraping || isConsulting;
+  const isBusy = isExtractingKeywords || isScraping || isConsulting;
 
   useEffect(() => {
     scrollAnchorRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages, isScraping, isConsulting, error]);
+  }, [messages, isExtractingKeywords, isScraping, isConsulting, error]);
 
   const replaceAssistantMessage = (messageId: string, nextContent: string) => {
     setMessages((prev) =>
@@ -97,6 +98,7 @@ export default function Home() {
     userQuery: string,
     scrapedData: AmazonScrapeResult[],
     assistantMessageId: string,
+    messageHistory: ChatMessage[],
   ) => {
     const response = await fetch("/api/chat", {
       method: "POST",
@@ -106,6 +108,7 @@ export default function Home() {
       body: JSON.stringify({
         query: userQuery,
         scrapedData,
+        messages: messageHistory.map((m) => ({ role: m.role, content: m.content })),
       }),
     });
 
@@ -167,7 +170,16 @@ export default function Home() {
     ]);
 
     try {
-      await requestConsultantResponse(currentQuery, scrapedData, assistantMessageId);
+      const messagesAtScrapeTime = [
+        ...messages,
+        { id: assistantMessageId, role: "assistant" as const, content: "" },
+      ];
+      await requestConsultantResponse(
+        currentQuery,
+        scrapedData,
+        assistantMessageId,
+        messagesAtScrapeTime,
+      );
     } catch (requestError) {
       const message =
         requestError instanceof Error
@@ -215,12 +227,12 @@ export default function Home() {
     };
   }, []);
 
-  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
 
-    const nextQuery = query.trim();
+    const userMessage = query.trim();
 
-    if (!nextQuery || isBusy) {
+    if (!userMessage || isBusy) {
       return;
     }
 
@@ -231,21 +243,50 @@ export default function Home() {
       {
         id: makeId(),
         role: "user",
-        content: nextQuery,
+        content: userMessage,
       },
     ]);
     setQuery("");
-    setIsScraping(true);
-    setIsConsulting(false);
-    pendingQueryRef.current = nextQuery;
+    pendingQueryRef.current = userMessage;
 
-    window.postMessage(
-      {
-        type: "START_SCRAPE",
-        query: nextQuery,
-      },
-      window.location.origin,
-    );
+    setIsExtractingKeywords(true);
+
+    try {
+      const res = await fetch("/api/keywords", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          userMessage,
+          recentMessages: messages
+            .slice(-4)
+            .map((m) => ({ role: m.role, content: m.content })),
+        }),
+      });
+
+      const json = await res.json();
+
+      if (!res.ok) {
+        throw new Error(json.error || "Failed to extract search keywords.");
+      }
+
+      const searchKeywords = String(json.keywords || userMessage).trim();
+      setIsExtractingKeywords(false);
+      setIsScraping(true);
+
+      window.postMessage(
+        {
+          type: "START_SCRAPE",
+          query: searchKeywords,
+        },
+        window.location.origin,
+      );
+    } catch (err) {
+      setIsExtractingKeywords(false);
+      const msg =
+        err instanceof Error ? err.message : "Failed to extract keywords.";
+      setError(msg);
+      pendingQueryRef.current = null;
+    }
   };
 
   return (
@@ -333,8 +374,15 @@ export default function Home() {
             </div>
           )}
 
-          {(isScraping || isConsulting || error || lastScrapedItems) && (
+          {(isExtractingKeywords || isScraping || isConsulting || error || lastScrapedItems) && (
             <div className="mt-5 space-y-3">
+              {isExtractingKeywords && (
+                <div className="inline-flex items-center gap-3 rounded-full border border-violet-300/20 bg-violet-300/10 px-4 py-2 text-sm text-violet-100">
+                  <span className="h-2 w-2 animate-pulse rounded-full bg-violet-300" />
+                  Extracting search keywords...
+                </div>
+              )}
+
               {isScraping && (
                 <div className="inline-flex items-center gap-3 rounded-full border border-amber-300/20 bg-amber-300/10 px-4 py-2 text-sm text-amber-100">
                   <span className="h-2 w-2 animate-pulse rounded-full bg-amber-300" />

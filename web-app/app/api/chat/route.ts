@@ -8,9 +8,15 @@ type AmazonScrapeResult = {
   url: string;
 };
 
+type ChatMessage = {
+  role: "user" | "assistant";
+  content: string;
+};
+
 type ChatRequestBody = {
   query: string;
   scrapedData: AmazonScrapeResult[];
+  messages?: ChatMessage[];
 };
 
 const isAmazonScrapeResult = (value: unknown): value is AmazonScrapeResult => {
@@ -28,19 +34,23 @@ const isAmazonScrapeResult = (value: unknown): value is AmazonScrapeResult => {
   );
 };
 
+const isChatMessage = (v: unknown): v is ChatMessage =>
+  v !== null &&
+  typeof v === "object" &&
+  typeof (v as ChatMessage).role === "string" &&
+  ((v as ChatMessage).role === "user" || (v as ChatMessage).role === "assistant") &&
+  typeof (v as ChatMessage).content === "string";
+
 const isValidBody = (value: unknown): value is ChatRequestBody => {
-  if (!value || typeof value !== "object") {
+  if (!value || typeof value !== "object") return false;
+  const c = value as Partial<ChatRequestBody>;
+  if (typeof c.query !== "string" || c.query.trim().length === 0) return false;
+  if (!Array.isArray(c.scrapedData) || !c.scrapedData.every(isAmazonScrapeResult))
     return false;
+  if (c.messages !== undefined) {
+    if (!Array.isArray(c.messages) || !c.messages.every(isChatMessage)) return false;
   }
-
-  const candidate = value as Partial<ChatRequestBody>;
-
-  return (
-    typeof candidate.query === "string" &&
-    candidate.query.trim().length > 0 &&
-    Array.isArray(candidate.scrapedData) &&
-    candidate.scrapedData.every(isAmazonScrapeResult)
-  );
+  return true;
 };
 
 export async function POST(request: Request) {
@@ -59,7 +69,7 @@ export async function POST(request: Request) {
     if (!isValidBody(body)) {
       return Response.json(
         {
-          error: "Invalid request body. Expected { query: string, scrapedData: AmazonScrapeResult[] }.",
+          error: "Invalid request body. Expected { query: string, scrapedData: AmazonScrapeResult[], messages?: ChatMessage[] }.",
         },
         { status: 400 },
       );
@@ -67,16 +77,24 @@ export async function POST(request: Request) {
 
     const sanitizedQuery = body.query.trim();
     const scrapedData = body.scrapedData;
+    const messages = body.messages ?? [];
+
+    const contextBlock =
+      messages.length > 0
+        ? `\n\nConversation history (use for context—earlier questions, budget, preferences):\n${messages
+            .map((m) => `${m.role}: ${m.content}`)
+            .join("\n")}`
+        : "";
 
     const result = streamText({
       model: google("gemini-2.5-flash"),
-      temperature: 0.25,
+      temperature: 0.3,
       system: [
-        "You are a brutally honest tech consultant.",
-        "Be concise, practical, and decisive.",
+        "You are a sharp, natural tech consultant. Sound human—conversational but direct.",
+        "Use the full conversation context so your answers stay relevant and coherent.",
         "Analyze the provided scraped Amazon JSON and pick Three best options for the user's request.",
         "If all options are bad fits, say so plainly and choose the least-bad option.",
-        "Use markdown output only.",
+        "Use markdown only. Be concise (roughly 6–12 lines per product).",
         "MAXIMIZE THE BUDGET. If the user has $2,000, find the absolute best specs near $2,000 (e.g., an RTX 4070). Do not recommend a cheap $1,000 laptop unless specifically asked for a budget laptop.",
         "Do not invent specs that are not present in the scraped data.",
         "Do not output raw source URLs from the scraped JSON.",
@@ -84,7 +102,7 @@ export async function POST(request: Request) {
         "You must include affiliate link line for all the recommended product. Use this EXACT format with no space or colon between the bracket and parenthesis (replace {ASIN} only): [View on Amazon](https://amazon.ca/dp/{ASIN})",
       ].join(" "),
       prompt: [
-        `User query: ${sanitizedQuery}`,
+        `User query: ${sanitizedQuery}${contextBlock}`,
         "",
         "Scraped Amazon JSON:",
         JSON.stringify(scrapedData, null, 2),
