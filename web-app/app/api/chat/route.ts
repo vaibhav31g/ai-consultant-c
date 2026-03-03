@@ -17,6 +17,20 @@ type ChatRequestBody = {
   query: string;
   scrapedData: AmazonScrapeResult[];
   messages?: ChatMessage[];
+  systemState?: {
+    budget?: string | null;
+    screen?: string | null;
+    ram?: string | null;
+    size?: string | null;
+    storage?: string | null;
+    productType?: string | null;
+    useCase?: string | null;
+    brand?: string | null;
+    gpu?: string | null;
+    cpu?: string | null;
+    os?: string | null;
+    extras?: string[];
+  };
 };
 
 const isAmazonScrapeResult = (value: unknown): value is AmazonScrapeResult => {
@@ -50,7 +64,60 @@ const isValidBody = (value: unknown): value is ChatRequestBody => {
   if (c.messages !== undefined) {
     if (!Array.isArray(c.messages) || !c.messages.every(isChatMessage)) return false;
   }
+  if (
+    c.systemState !== undefined &&
+    (c.systemState === null || typeof c.systemState !== "object")
+  ) {
+    return false;
+  }
   return true;
+};
+
+const buildStateBlock = (systemState: ChatRequestBody["systemState"]): string => {
+  if (!systemState || typeof systemState !== "object") {
+    return "";
+  }
+
+  const lines: string[] = [];
+  const pushIfValue = (label: string, value: unknown) => {
+    if (typeof value !== "string") {
+      return;
+    }
+    const trimmed = value.trim();
+    if (!trimmed) {
+      return;
+    }
+    lines.push(`${label}: ${trimmed}`);
+  };
+
+  pushIfValue("productType", systemState.productType);
+  pushIfValue("useCase", systemState.useCase);
+  pushIfValue("budget", systemState.budget);
+  pushIfValue("screen", systemState.screen);
+  pushIfValue("ram", systemState.ram);
+  pushIfValue("storage", systemState.storage);
+  pushIfValue("size", systemState.size);
+  pushIfValue("gpu", systemState.gpu);
+  pushIfValue("cpu", systemState.cpu);
+  pushIfValue("os", systemState.os);
+  pushIfValue("brand", systemState.brand);
+
+  if (Array.isArray(systemState.extras)) {
+    const extras = systemState.extras
+      .filter((item) => typeof item === "string")
+      .map((item) => item.trim())
+      .filter(Boolean);
+
+    if (extras.length > 0) {
+      lines.push(`extras: ${extras.join(", ")}`);
+    }
+  }
+
+  if (lines.length === 0) {
+    return "";
+  }
+
+  return `\n\nKnown preference state (apply these unless user changed them):\n${lines.join("\n")}`;
 };
 
 export async function POST(request: Request) {
@@ -78,6 +145,7 @@ export async function POST(request: Request) {
     const sanitizedQuery = body.query.trim();
     const scrapedData = body.scrapedData;
     const messages = body.messages ?? [];
+    const stateBlock = buildStateBlock(body.systemState);
 
     const contextBlock =
       messages.length > 0
@@ -102,7 +170,7 @@ export async function POST(request: Request) {
         "You must include affiliate link line for all the recommended product. Use this EXACT format with no space or colon between the bracket and parenthesis (replace {ASIN} only): [View on Amazon](https://amazon.ca/dp/{ASIN})",
       ].join(" "),
       prompt: [
-        `User query: ${sanitizedQuery}${contextBlock}`,
+        `User query: ${sanitizedQuery}${contextBlock}${stateBlock}`,
         "",
         "Scraped Amazon JSON:",
         JSON.stringify(scrapedData, null, 2),

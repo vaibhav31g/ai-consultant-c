@@ -4,6 +4,20 @@ import { generateText } from "ai";
 type KeywordsRequestBody = {
   userMessage: string;
   recentMessages?: { role: "user" | "assistant"; content: string }[];
+  systemState?: {
+    budget?: string | null;
+    screen?: string | null;
+    ram?: string | null;
+    size?: string | null;
+    storage?: string | null;
+    productType?: string | null;
+    useCase?: string | null;
+    brand?: string | null;
+    gpu?: string | null;
+    cpu?: string | null;
+    os?: string | null;
+    extras?: string[];
+  };
 };
 
 const isValidBody = (value: unknown): value is KeywordsRequestBody => {
@@ -12,13 +26,65 @@ const isValidBody = (value: unknown): value is KeywordsRequestBody => {
   return typeof v.userMessage === "string" && v.userMessage.trim().length > 0;
 };
 
-const KEYWORDS_SYSTEM = `You turn messy, detailed user requests into 3–4 (more words if needed for all the specifications , try not to go above 7 words) effective Amazon search keywords.
+const KEYWORDS_SYSTEM = `You turn messy, detailed user requests into concise, effective Amazon search keywords.
 
 Rules:
 - Remove conversational filler: "I want", "Can you find", "Looking for", etc.
-- Remove budget/price info (we handle that later when recommending).
-- Keep technical specs: OLED, RTX 4080, 32GB, mechanical keyboard, etc.
+- Keep important constraints and specs when available: budget, OLED, RTX 4080, 32GB, 16-inch, etc.
+- Prefer a focused keyword string (roughly 4-10 terms).
 - Output ONLY the keywords, separated by spaces. Nothing else—no quotes, bullets, or explanation.`;
+
+const buildStateContext = (
+  systemState: KeywordsRequestBody["systemState"],
+): string => {
+  if (!systemState || typeof systemState !== "object") {
+    return "";
+  }
+
+  const parts: string[] = [];
+
+  const pushIfString = (label: string, value: unknown) => {
+    if (typeof value !== "string") {
+      return;
+    }
+
+    const trimmed = value.trim();
+    if (!trimmed) {
+      return;
+    }
+
+    parts.push(`${label}: ${trimmed}`);
+  };
+
+  pushIfString("productType", systemState.productType);
+  pushIfString("useCase", systemState.useCase);
+  pushIfString("budget", systemState.budget);
+  pushIfString("screen", systemState.screen);
+  pushIfString("ram", systemState.ram);
+  pushIfString("storage", systemState.storage);
+  pushIfString("size", systemState.size);
+  pushIfString("gpu", systemState.gpu);
+  pushIfString("cpu", systemState.cpu);
+  pushIfString("os", systemState.os);
+  pushIfString("brand", systemState.brand);
+
+  if (Array.isArray(systemState.extras)) {
+    const extras = systemState.extras
+      .filter((item) => typeof item === "string")
+      .map((item) => item.trim())
+      .filter(Boolean);
+
+    if (extras.length > 0) {
+      parts.push(`extras: ${extras.join(", ")}`);
+    }
+  }
+
+  if (parts.length === 0) {
+    return "";
+  }
+
+  return "\nKnown preference state:\n" + parts.join("\n");
+};
 
 export async function POST(request: Request) {
   try {
@@ -37,7 +103,7 @@ export async function POST(request: Request) {
       );
     }
 
-    const { userMessage, recentMessages = [] } = body;
+    const { userMessage, recentMessages = [], systemState } = body;
     const context =
       recentMessages.length > 0
         ? "\nRecent conversation (use for context):\n" +
@@ -46,12 +112,13 @@ export async function POST(request: Request) {
             .map((m) => `${m.role}: ${m.content}`)
             .join("\n")
         : "";
+    const stateContext = buildStateContext(systemState);
 
     const { text } = await generateText({
       model: google("gemini-2.5-flash"),
       temperature: 0.1,
       system: KEYWORDS_SYSTEM,
-      prompt: `User request${context ? " (with context)" : ""}:\n${userMessage.trim()}\n\nOutput 3–4(more words if needed for all the specifications , try not to go above 7 words) keywords only:`,
+      prompt: `User request${context ? " (with context)" : ""}:\n${userMessage.trim()}${context}${stateContext}\n\nOutput focused keyword string only:`,
     });
 
     const keywords = text.trim().replace(/\s+/g, " ");

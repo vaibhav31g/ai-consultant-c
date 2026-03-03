@@ -26,6 +26,45 @@ type ChatMessage = {
   content: string;
 };
 
+type SystemState = {
+  budget: string | null;
+  screen: string | null;
+  ram: string | null;
+  size: string | null;
+  storage: string | null;
+  productType: string | null;
+  useCase: string | null;
+  brand: string | null;
+  gpu: string | null;
+  cpu: string | null;
+  os: string | null;
+  extras: string[];
+};
+
+type AssistantTurnApiResponse = {
+  intent: "SEARCH" | "CHAT";
+  readiness: "NOT_READY" | "READY_NEEDS_PERMISSION" | "READY_AUTO";
+  shouldStartSearch: boolean;
+  assistantMessage: string;
+  updatedSystemState: SystemState;
+  queryForKeywords: string | null;
+};
+
+const DEFAULT_SYSTEM_STATE: SystemState = {
+  budget: null,
+  screen: null,
+  ram: null,
+  size: null,
+  storage: null,
+  productType: null,
+  useCase: null,
+  brand: null,
+  gpu: null,
+  cpu: null,
+  os: null,
+  extras: [],
+};
+
 const makeId = () => `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 
 const isAmazonScrapeResult = (value: unknown): value is AmazonScrapeResult => {
@@ -67,9 +106,87 @@ const isScrapeErrorMessage = (value: unknown): value is ScrapeErrorPageMessage =
   return candidate.type === "SCRAPE_ERROR" && typeof candidate.error === "string";
 };
 
+const isNullableString = (value: unknown): value is string | null =>
+  value === null || typeof value === "string";
+
+const isSystemState = (value: unknown): value is SystemState => {
+  if (!value || typeof value !== "object") {
+    return false;
+  }
+
+  const candidate = value as Partial<SystemState>;
+
+  return (
+    isNullableString(candidate.budget) &&
+    isNullableString(candidate.screen) &&
+    isNullableString(candidate.ram) &&
+    isNullableString(candidate.size) &&
+    isNullableString(candidate.storage) &&
+    isNullableString(candidate.productType) &&
+    isNullableString(candidate.useCase) &&
+    isNullableString(candidate.brand) &&
+    isNullableString(candidate.gpu) &&
+    isNullableString(candidate.cpu) &&
+    isNullableString(candidate.os) &&
+    Array.isArray(candidate.extras) &&
+    candidate.extras.every((item) => typeof item === "string")
+  );
+};
+
+const isAssistantTurnApiResponse = (
+  value: unknown,
+): value is AssistantTurnApiResponse => {
+  if (!value || typeof value !== "object") {
+    return false;
+  }
+
+  const candidate = value as Partial<AssistantTurnApiResponse>;
+
+  return (
+    (candidate.intent === "SEARCH" || candidate.intent === "CHAT") &&
+    (candidate.readiness === "NOT_READY" ||
+      candidate.readiness === "READY_NEEDS_PERMISSION" ||
+      candidate.readiness === "READY_AUTO") &&
+    typeof candidate.shouldStartSearch === "boolean" &&
+    typeof candidate.assistantMessage === "string" &&
+    isSystemState(candidate.updatedSystemState) &&
+    (candidate.queryForKeywords === null ||
+      typeof candidate.queryForKeywords === "string")
+  );
+};
+
+const safeParseJson = async (response: Response): Promise<unknown> => {
+  try {
+    return await response.json();
+  } catch {
+    return null;
+  }
+};
+
+const readErrorMessage = (payload: unknown, fallback: string): string => {
+  if (
+    payload &&
+    typeof payload === "object" &&
+    "error" in payload &&
+    typeof (payload as { error: unknown }).error === "string"
+  ) {
+    return (payload as { error: string }).error;
+  }
+
+  return fallback;
+};
+
+const toApiMessageHistory = (history: ChatMessage[]) =>
+  history.slice(-8).map((message) => ({
+    role: message.role,
+    content: message.content,
+  }));
+
 export default function Home() {
   const [query, setQuery] = useState("");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [systemState, setSystemState] = useState<SystemState>(DEFAULT_SYSTEM_STATE);
+  const [isThinking, setIsThinking] = useState(false);
   const [isExtractingKeywords, setIsExtractingKeywords] = useState(false);
   const [isScraping, setIsScraping] = useState(false);
   const [isConsulting, setIsConsulting] = useState(false);
@@ -79,12 +196,17 @@ export default function Home() {
   const pendingQueryRef = useRef<string | null>(null);
   const scrollAnchorRef = useRef<HTMLDivElement | null>(null);
   const activeAssistantMessageIdRef = useRef<string | null>(null);
+  const systemStateRef = useRef<SystemState>(DEFAULT_SYSTEM_STATE);
 
-  const isBusy = isExtractingKeywords || isScraping || isConsulting;
+  const isBusy = isThinking || isExtractingKeywords || isScraping || isConsulting;
+
+  useEffect(() => {
+    systemStateRef.current = systemState;
+  }, [systemState]);
 
   useEffect(() => {
     scrollAnchorRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages, isExtractingKeywords, isScraping, isConsulting, error]);
+  }, [messages, isThinking, isExtractingKeywords, isScraping, isConsulting, error]);
 
   const replaceAssistantMessage = (messageId: string, nextContent: string) => {
     setMessages((prev) =>
@@ -109,6 +231,7 @@ export default function Home() {
         query: userQuery,
         scrapedData,
         messages: messageHistory.map((m) => ({ role: m.role, content: m.content })),
+        systemState: systemStateRef.current,
       }),
     });
 
@@ -144,6 +267,73 @@ export default function Home() {
       assistantMessageId,
       streamedText.trim() || "No recommendation returned.",
     );
+  };
+
+  const requestAssistantTurn = async (
+    userMessage: string,
+    messageHistory: ChatMessage[],
+  ): Promise<AssistantTurnApiResponse> => {
+    const response = await fetch("/api/assistant-turn", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        userMessage,
+        recentMessages: toApiMessageHistory(messageHistory),
+        systemState: systemStateRef.current,
+      }),
+    });
+
+    const payload = await safeParseJson(response);
+
+    if (!response.ok) {
+      throw new Error(readErrorMessage(payload, "Failed to process assistant turn."));
+    }
+
+    if (!isAssistantTurnApiResponse(payload)) {
+      throw new Error("Assistant turn API returned an invalid response.");
+    }
+
+    return payload;
+  };
+
+  const extractSearchKeywords = async (
+    seedQuery: string,
+    messageHistory: ChatMessage[],
+    nextSystemState: SystemState,
+  ): Promise<string> => {
+    const response = await fetch("/api/keywords", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        userMessage: seedQuery,
+        recentMessages: toApiMessageHistory(messageHistory),
+        systemState: nextSystemState,
+      }),
+    });
+
+    const payload = await safeParseJson(response);
+
+    if (!response.ok) {
+      throw new Error(
+        readErrorMessage(payload, "Failed to extract search keywords."),
+      );
+    }
+
+    const keywords =
+      payload &&
+      typeof payload === "object" &&
+      "keywords" in payload &&
+      typeof (payload as { keywords: unknown }).keywords === "string"
+        ? (payload as { keywords: string }).keywords
+        : seedQuery;
+
+    const trimmed = keywords.trim();
+
+    if (!trimmed) {
+      throw new Error("Keyword extractor returned an empty query.");
+    }
+
+    return trimmed;
   };
 
   const handleScrapeSuccess = useEffectEvent(async (scrapedData: AmazonScrapeResult[]) => {
@@ -238,38 +428,49 @@ export default function Home() {
 
     setError(null);
     setLastScrapedItems(null);
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: makeId(),
-        role: "user",
-        content: userMessage,
-      },
-    ]);
+    const userTurn: ChatMessage = {
+      id: makeId(),
+      role: "user",
+      content: userMessage,
+    };
+    const historyWithUser = [...messages, userTurn];
+    setMessages(historyWithUser);
     setQuery("");
-    pendingQueryRef.current = userMessage;
-
-    setIsExtractingKeywords(true);
+    setIsThinking(true);
 
     try {
-      const res = await fetch("/api/keywords", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          userMessage,
-          recentMessages: messages
-            .slice(-4)
-            .map((m) => ({ role: m.role, content: m.content })),
-        }),
-      });
+      const turn = await requestAssistantTurn(userMessage, historyWithUser);
+      setSystemState(turn.updatedSystemState);
+      systemStateRef.current = turn.updatedSystemState;
 
-      const json = await res.json();
+      let historyAfterAssistant = historyWithUser;
+      const assistantReply = turn.assistantMessage.trim();
 
-      if (!res.ok) {
-        throw new Error(json.error || "Failed to extract search keywords.");
+      if (assistantReply) {
+        const assistantTurn: ChatMessage = {
+          id: makeId(),
+          role: "assistant",
+          content: assistantReply,
+        };
+        historyAfterAssistant = [...historyWithUser, assistantTurn];
+        setMessages(historyAfterAssistant);
       }
 
-      const searchKeywords = String(json.keywords || userMessage).trim();
+      if (!turn.shouldStartSearch) {
+        pendingQueryRef.current = null;
+        return;
+      }
+
+      const querySeed = (turn.queryForKeywords || userMessage).trim();
+      pendingQueryRef.current = querySeed;
+
+      setIsThinking(false);
+      setIsExtractingKeywords(true);
+      const searchKeywords = await extractSearchKeywords(
+        querySeed,
+        historyAfterAssistant,
+        turn.updatedSystemState,
+      );
       setIsExtractingKeywords(false);
       setIsScraping(true);
 
@@ -282,10 +483,13 @@ export default function Home() {
       );
     } catch (err) {
       setIsExtractingKeywords(false);
+      setIsThinking(false);
       const msg =
-        err instanceof Error ? err.message : "Failed to extract keywords.";
+        err instanceof Error ? err.message : "Failed to process chat turn.";
       setError(msg);
       pendingQueryRef.current = null;
+    } finally {
+      setIsThinking(false);
     }
   };
 
@@ -302,7 +506,7 @@ export default function Home() {
                 Find the best tech buy, fast
               </h1>
               <p className="mt-2 max-w-2xl text-sm text-slate-300">
-                Ask for a product. The extension scouts Amazon listings, then Gemini gives a blunt recommendation.
+                Chat naturally to refine what you want. I only trigger Amazon scouting when your intent is clearly search-ready.
               </p>
             </div>
             <div className="hidden rounded-2xl border border-white/10 bg-white/5 px-3 py-2 text-right text-xs text-slate-300 sm:block">
@@ -374,8 +578,20 @@ export default function Home() {
             </div>
           )}
 
-          {(isExtractingKeywords || isScraping || isConsulting || error || lastScrapedItems) && (
+          {(isThinking ||
+            isExtractingKeywords ||
+            isScraping ||
+            isConsulting ||
+            error ||
+            lastScrapedItems) && (
             <div className="mt-5 space-y-3">
+              {isThinking && !isExtractingKeywords && !isScraping && !isConsulting && (
+                <div className="inline-flex items-center gap-3 rounded-full border border-cyan-300/20 bg-cyan-300/10 px-4 py-2 text-sm text-cyan-50">
+                  <span className="h-2 w-2 animate-pulse rounded-full bg-cyan-300" />
+                  Thinking...
+                </div>
+              )}
+
               {isExtractingKeywords && (
                 <div className="inline-flex items-center gap-3 rounded-full border border-violet-300/20 bg-violet-300/10 px-4 py-2 text-sm text-violet-100">
                   <span className="h-2 w-2 animate-pulse rounded-full bg-violet-300" />
@@ -435,7 +651,7 @@ export default function Home() {
                 disabled={isBusy || query.trim().length === 0}
                 className="inline-flex h-12 items-center justify-center rounded-xl bg-gradient-to-r from-cyan-300 to-emerald-300 px-5 text-sm font-semibold text-slate-950 transition hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-50 sm:min-w-40"
               >
-                {isBusy ? "Working..." : "Scout + Advise"}
+                {isBusy ? "Working..." : "Send"}
               </button>
             </div>
             <p className="text-xs text-slate-500">
