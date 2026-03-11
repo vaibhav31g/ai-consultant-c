@@ -61,6 +61,7 @@ const DEFAULT_SYSTEM_STATE: SystemState = {
 const makeId = () => `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 const SCRAPER_API_BASE_URL =
   process.env.NEXT_PUBLIC_SCRAPER_API_BASE_URL ?? "http://localhost:8000";
+const AMAZON_SCRAPE_PAGE_SIZE = 48;
 
 const isAmazonScrapeResult = (value: unknown): value is AmazonScrapeResult => {
   if (!value || typeof value !== "object") {
@@ -413,7 +414,7 @@ export default function Home() {
 
   const requestAmazonScrape = async (
     keywords: string,
-    limit = 15,
+    limit = AMAZON_SCRAPE_PAGE_SIZE,
   ): Promise<AmazonScrapeResult[]> => {
     const base = SCRAPER_API_BASE_URL.replace(/\/+$/, "");
     const params = new URLSearchParams({
