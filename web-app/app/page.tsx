@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useEffect, useEffectEvent, useRef, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 
 type AmazonScrapeResult = {
@@ -10,14 +10,8 @@ type AmazonScrapeResult = {
   url: string;
 };
 
-type ScrapeSuccessPageMessage = {
-  type: "SCRAPE_SUCCESS";
+type ScrapeApiResponse = {
   data: AmazonScrapeResult[];
-};
-
-type ScrapeErrorPageMessage = {
-  type: "SCRAPE_ERROR";
-  error: string;
 };
 
 type ChatMessage = {
@@ -65,6 +59,8 @@ const DEFAULT_SYSTEM_STATE: SystemState = {
 };
 
 const makeId = () => `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+const SCRAPER_API_BASE_URL =
+  process.env.NEXT_PUBLIC_SCRAPER_API_BASE_URL ?? "http://localhost:8000";
 
 const isAmazonScrapeResult = (value: unknown): value is AmazonScrapeResult => {
   if (!value || typeof value !== "object") {
@@ -81,28 +77,14 @@ const isAmazonScrapeResult = (value: unknown): value is AmazonScrapeResult => {
   );
 };
 
-const isScrapeSuccessMessage = (value: unknown): value is ScrapeSuccessPageMessage => {
+const isScrapeApiResponse = (value: unknown): value is ScrapeApiResponse => {
   if (!value || typeof value !== "object") {
     return false;
   }
 
-  const candidate = value as Partial<ScrapeSuccessPageMessage>;
+  const candidate = value as Partial<ScrapeApiResponse>;
 
-  return (
-    candidate.type === "SCRAPE_SUCCESS" &&
-    Array.isArray(candidate.data) &&
-    candidate.data.every(isAmazonScrapeResult)
-  );
-};
-
-const isScrapeErrorMessage = (value: unknown): value is ScrapeErrorPageMessage => {
-  if (!value || typeof value !== "object") {
-    return false;
-  }
-
-  const candidate = value as Partial<ScrapeErrorPageMessage>;
-
-  return candidate.type === "SCRAPE_ERROR" && typeof candidate.error === "string";
+  return Array.isArray(candidate.data) && candidate.data.every(isAmazonScrapeResult);
 };
 
 const isNullableString = (value: unknown): value is string | null =>
@@ -169,6 +151,14 @@ const readErrorMessage = (payload: unknown, fallback: string): string => {
     typeof (payload as { error: unknown }).error === "string"
   ) {
     return (payload as { error: string }).error;
+  }
+  if (
+    payload &&
+    typeof payload === "object" &&
+    "detail" in payload &&
+    typeof (payload as { detail: unknown }).detail === "string"
+  ) {
+    return (payload as { detail: string }).detail;
   }
 
   return fallback;
@@ -421,7 +411,30 @@ export default function Home() {
     return analysis;
   };
 
-  const handleScrapeSuccess = useEffectEvent(async (scrapedData: AmazonScrapeResult[]) => {
+  const requestAmazonScrape = async (
+    keywords: string,
+    limit = 15,
+  ): Promise<AmazonScrapeResult[]> => {
+    const base = SCRAPER_API_BASE_URL.replace(/\/+$/, "");
+    const params = new URLSearchParams({
+      keywords,
+      limit: String(limit),
+    });
+    const response = await fetch(`${base}/scrape?${params.toString()}`);
+    const payload = await safeParseJson(response);
+
+    if (!response.ok) {
+      throw new Error(readErrorMessage(payload, "Scraper API request failed."));
+    }
+
+    if (!isScrapeApiResponse(payload)) {
+      throw new Error("Scraper API returned an invalid response.");
+    }
+
+    return payload.data;
+  };
+
+  const handleScrapeSuccess = async (scrapedData: AmazonScrapeResult[]) => {
     const currentQuery = pendingQueryRef.current;
 
     if (!currentQuery) {
@@ -475,38 +488,15 @@ export default function Home() {
       activeAssistantMessageIdRef.current = null;
       setIsConsulting(false);
     }
-  });
+  };
 
-  const handleScrapeError = useEffectEvent((extensionError: string) => {
+  const handleScrapeError = (extensionError: string) => {
     pendingQueryRef.current = null;
     activeAssistantMessageIdRef.current = null;
     setIsScraping(false);
     setIsConsulting(false);
     setError(extensionError);
-  });
-
-  useEffect(() => {
-    const listener = (event: MessageEvent) => {
-      if (event.source !== window) {
-        return;
-      }
-
-      if (isScrapeSuccessMessage(event.data)) {
-        void handleScrapeSuccess(event.data.data);
-        return;
-      }
-
-      if (isScrapeErrorMessage(event.data)) {
-        handleScrapeError(event.data.error);
-      }
-    };
-
-    window.addEventListener("message", listener);
-
-    return () => {
-      window.removeEventListener("message", listener);
-    };
-  }, []);
+  };
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -610,20 +600,16 @@ export default function Home() {
       );
       setIsExtractingKeywords(false);
       setIsScraping(true);
-
-      window.postMessage(
-        {
-          type: "START_SCRAPE",
-          query: searchKeywords,
-        },
-        window.location.origin,
-      );
+      const scrapedData = await requestAmazonScrape(searchKeywords);
+      await handleScrapeSuccess(scrapedData);
     } catch (err) {
+      setIsScraping(false);
+      setIsConsulting(false);
       setIsExtractingKeywords(false);
       setIsThinking(false);
       const msg =
         err instanceof Error ? err.message : "Failed to process chat turn.";
-      setError(msg);
+      handleScrapeError(msg);
       pendingQueryRef.current = null;
     } finally {
       setIsThinking(false);
@@ -647,8 +633,8 @@ export default function Home() {
               </p>
             </div>
             <div className="hidden rounded-2xl border border-white/10 bg-white/5 px-3 py-2 text-right text-xs text-slate-300 sm:block">
-              <div className="font-medium text-slate-100">Extension bridge</div>
-              <div>window.postMessage</div>
+              <div className="font-medium text-slate-100">Scraper backend</div>
+              <div>FastAPI + Scrapling</div>
             </div>
           </div>
         </header>
@@ -752,7 +738,7 @@ export default function Home() {
 
               {lastScrapedItems && !isScraping && (
                 <div className="text-xs text-slate-400">
-                  Received {lastScrapedItems.length} scraped item{lastScrapedItems.length === 1 ? "" : "s"} from extension.
+                  Received {lastScrapedItems.length} scraped item{lastScrapedItems.length === 1 ? "" : "s"} from scraper API.
                 </div>
               )}
 
@@ -792,7 +778,7 @@ export default function Home() {
               </button>
             </div>
             <p className="text-xs text-slate-500">
-              This app only consumes the scraped JSON from the Chrome extension. No scraping runs in Next.js.
+              This app fetches scraped Amazon JSON from your Python scraper API. No scraping runs in Next.js.
             </p>
           </form>
         </footer>
