@@ -236,7 +236,13 @@ async def scrape_amazon(
             StealthyFetcher.fetch,
             search_url,
             headless=True,
-            network_idle=True,
+            # Amazon pages often keep making background requests, so waiting for
+            # "network idle" can frequently hit Playwright's default 30s timeout.
+            network_idle=False,
+            wait=1500,
+            timeout=90_000,
+            block_images=True,
+            disable_resources=True,
         )
     except Exception as error:
         raise HTTPException(
