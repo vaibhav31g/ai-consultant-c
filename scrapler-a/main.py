@@ -6,6 +6,8 @@ from html import unescape
 from typing import Any, Iterable, List
 from urllib.parse import quote_plus
 
+import httpx
+from bs4 import BeautifulSoup
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -14,6 +16,23 @@ from scrapling.fetchers import StealthyFetcher
 PAGE_SIZE = 48
 CAPTCHA_BLOCK_MARKER = "To discuss automated access to Amazon data please contact"
 ASIN_PATTERN = re.compile(r"^[A-Z0-9]{10}$")
+AMAZON_CA_BASE_URL = "https://www.amazon.ca"
+AMAZON_BROWSER_HEADERS = {
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Cache-Control": "max-age=0",
+    "Sec-CH-UA": '"Chromium";v="122", "Not(A:Brand";v="24", "Google Chrome";v="122"',
+    "Sec-CH-UA-Mobile": "?0",
+    "Sec-CH-UA-Platform": '"macOS"',
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "same-origin",
+    "Upgrade-Insecure-Requests": "1",
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+    ),
+}
 
 
 class AmazonScrapeResult(BaseModel):
@@ -150,6 +169,66 @@ def _clean_html_text(value: str) -> str:
     return _clean_text(unescape(re.sub(r"<[^>]+>", " ", value)))
 
 
+def _parse_with_soup(html: str) -> list[AmazonScrapeResult]:
+    if not html.strip():
+        return []
+
+    soup = BeautifulSoup(html, "html.parser")
+    cards = soup.select('[data-component-type="s-search-result"][data-asin]')
+    parsed: list[AmazonScrapeResult] = []
+
+    for card in cards:
+        asin = _clean_text(card.get("data-asin", "")).upper()
+        if not _is_valid_asin(asin):
+            continue
+
+        title_el = card.select_one("h2 a span") or card.select_one("h2 span")
+        title = _clean_text(title_el.get_text(" ", strip=True) if title_el else "")
+
+        offscreen_el = card.select_one(".a-price .a-offscreen")
+        whole_el = card.select_one(".a-price .a-price-whole")
+        fraction_el = card.select_one(".a-price .a-price-fraction")
+
+        offscreen_price = _clean_text(offscreen_el.get_text(" ", strip=True) if offscreen_el else "")
+        whole = _clean_text(whole_el.get_text(" ", strip=True) if whole_el else "")
+        fraction = _clean_text(fraction_el.get_text(" ", strip=True) if fraction_el else "")
+        price = _normalize_price(offscreen_price, whole, fraction)
+
+        href_el = card.select_one("h2 a") or card.select_one("a.a-link-normal.s-no-outline")
+        raw_href = _clean_text(href_el.get("href", "") if href_el else "")
+        url = _build_canonical_amazon_url(raw_href, asin)
+
+        if not title or not price or not url:
+            continue
+
+        parsed.append(
+            AmazonScrapeResult(
+                asin=asin,
+                title=title,
+                price=price,
+                url=url,
+            )
+        )
+
+        if len(parsed) >= PAGE_SIZE:
+            break
+
+    return _dedupe_by_asin(parsed)
+
+
+async def _fetch_raw_html_with_browser_headers(search_url: str) -> str:
+    timeout = httpx.Timeout(30.0, connect=20.0)
+    async with httpx.AsyncClient(
+        follow_redirects=True,
+        timeout=timeout,
+        headers=AMAZON_BROWSER_HEADERS,
+    ) as client:
+        response = await client.get(search_url)
+        if response.status_code != 200:
+            raise RuntimeError(f"Amazon request failed with {response.status_code}")
+        return response.text
+
+
 def _parse_with_regex(html: str) -> list[AmazonScrapeResult]:
     card_regex = re.compile(
         r'<div[^>]*data-component-type="s-search-result"[^>]*data-asin="([A-Z0-9]{10})"[^>]*>'
@@ -227,17 +306,37 @@ async def scrape_amazon(
         raise HTTPException(status_code=400, detail="keywords cannot be empty")
 
     encoded = quote_plus(query)
-    search_url = f"https://www.amazon.ca/s?k={encoded}"
+    search_url = f"{AMAZON_CA_BASE_URL}/s?k={encoded}"
 
+    browser_fetch_error: Exception | None = None
+    html = ""
     try:
-        # Scrapling's StealthyFetcher uses Playwright sync APIs internally.
-        # Run it in a worker thread to avoid "Sync API inside asyncio loop" errors.
+        html = await _fetch_raw_html_with_browser_headers(search_url)
+    except Exception as error:
+        browser_fetch_error = error
+
+    if html and CAPTCHA_BLOCK_MARKER in html:
+        raise HTTPException(status_code=429, detail="Amazon blocked the request with a CAPTCHA.")
+
+    if html:
+        dom_results = _parse_with_soup(html)
+        if dom_results:
+            regex_results = _parse_with_regex(html) if len(dom_results) < PAGE_SIZE else []
+            merged = _dedupe_by_asin([*dom_results, *regex_results])
+            return ScrapeResponse(data=merged[:limit])
+
+        regex_results = _parse_with_regex(html)
+        if regex_results:
+            return ScrapeResponse(data=regex_results[:limit])
+
+    stealth_fetch_error: Exception | None = None
+    try:
+        # Keep browser automation fallback for extra resilience when direct HTTP
+        # fetch is blocked or Amazon serves sparse markup.
         page = await asyncio.to_thread(
             StealthyFetcher.fetch,
             search_url,
             headless=True,
-            # Amazon pages often keep making background requests, so waiting for
-            # "network idle" can frequently hit Playwright's default 30s timeout.
             network_idle=False,
             wait=1500,
             timeout=90_000,
@@ -245,24 +344,35 @@ async def scrape_amazon(
             disable_resources=True,
         )
     except Exception as error:
+        stealth_fetch_error = error
+        page = None
+
+    if page is not None:
+        fallback_html = _get_page_html(page)
+        if fallback_html and CAPTCHA_BLOCK_MARKER in fallback_html:
+            raise HTTPException(status_code=429, detail="Amazon blocked the request with a CAPTCHA.")
+
+        dom_results = _parse_with_selectors(page)
+        if dom_results:
+            regex_results = _parse_with_regex(fallback_html) if fallback_html and len(dom_results) < PAGE_SIZE else []
+            merged = _dedupe_by_asin([*dom_results, *regex_results])
+            return ScrapeResponse(data=merged[:limit])
+
+        if fallback_html:
+            regex_results = _parse_with_regex(fallback_html)
+            if regex_results:
+                return ScrapeResponse(data=regex_results[:limit])
+
+    if browser_fetch_error and stealth_fetch_error:
         raise HTTPException(
             status_code=502,
-            detail=f"Scraper fetch failed: {error}",
-        ) from error
+            detail=f"Scraper fetch failed: browser={browser_fetch_error}; stealth={stealth_fetch_error}",
+        )
 
-    html = _get_page_html(page)
-    if html and CAPTCHA_BLOCK_MARKER in html:
-        raise HTTPException(status_code=429, detail="Amazon blocked the request with a CAPTCHA.")
+    if browser_fetch_error:
+        raise HTTPException(status_code=502, detail=f"Scraper fetch failed: {browser_fetch_error}")
 
-    dom_results = _parse_with_selectors(page)
-
-    if dom_results:
-        regex_results = _parse_with_regex(html) if html and len(dom_results) < PAGE_SIZE else []
-        merged = _dedupe_by_asin([*dom_results, *regex_results])
-        return ScrapeResponse(data=merged[:limit])
-
-    if html:
-        regex_results = _parse_with_regex(html)
-        return ScrapeResponse(data=regex_results[:limit])
+    if stealth_fetch_error:
+        raise HTTPException(status_code=502, detail=f"Scraper fetch failed: {stealth_fetch_error}")
 
     return ScrapeResponse(data=[])

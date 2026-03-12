@@ -1,3 +1,5 @@
 fastapi
 uvicorn
 scrapling[fetchers]
+httpx
+beautifulsoup4
