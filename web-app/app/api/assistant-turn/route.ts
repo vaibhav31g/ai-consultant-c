@@ -45,7 +45,7 @@ type AssistantTurnResponse = {
   queryForKeywords: string | null;
 };
 
-type MissingField = "budget" | "cpu" | "gpu_or_screen";
+type MissingField = "product_or_use_case" | "budget_or_feature";
 
 const DEFAULT_SYSTEM_STATE: SystemState = {
   budget: null,
@@ -75,7 +75,7 @@ const SPEC_SIGNAL_PATTERN =
 const CASUAL_PATTERN = /^\s*(thanks|thank you|thx|cool|ok|okay|got it|sounds good|nice)\s*[.!]?\s*$/i;
 
 const ORCHESTRATOR_SYSTEM_PROMPT = [
-  "You are the intent router and profile updater for a shopping assistant.",
+  "You are the intent router and profile updater for a conversational, tech-bro shopping assistant.",
   "Output STRICT JSON only. No markdown, no commentary.",
   "Always update the profile state from the user's latest message.",
   "Return this exact JSON shape:",
@@ -85,9 +85,11 @@ const ORCHESTRATOR_SYSTEM_PROMPT = [
   "- INTENT_INTERVIEW: user wants a product but still lacks key specs.",
   "- INTENT_ANALYZE: user asks to compare/evaluate products already in context.",
   "Behavior rules:",
+  "- Keep tone casual and helpful, never robotic.",
   "- Never ask permission to start search when specs are clear.",
   "- If the user explicitly asks to search now, trigger INTENT_SEARCH using known profile data.",
-  "- For INTENT_INTERVIEW, ask one targeted question for one missing field only.",
+  "- For INTENT_INTERVIEW, ask at most one short targeted question.",
+  "- Do not fixate on CPU/GPU interrogation; those are optional unless user asks.",
   "- For INTENT_SEARCH, build queryForKeywords from profile + latest message.",
   "- For INTENT_ANALYZE, assistantMessage should be a short transition only.",
 ].join(" ");
@@ -271,36 +273,28 @@ const hasAnyConstraint = (state: SystemState): boolean =>
   hasProfileField(state.os) ||
   state.extras.length > 0;
 
+const hasSearchReadySpecs = (state: SystemState, userMessage: string): boolean =>
+  hasAnyConstraint(state) || SPEC_SIGNAL_PATTERN.test(userMessage);
+
 const getMissingProfileFields = (state: SystemState): MissingField[] => {
   const missing: MissingField[] = [];
 
-  if (!hasProfileField(state.budget)) {
-    missing.push("budget");
-  }
-
-  if (!hasProfileField(state.cpu)) {
-    missing.push("cpu");
-  }
-
-  if (!hasProfileField(state.gpu) && !hasProfileField(state.screen)) {
-    missing.push("gpu_or_screen");
+  if (!hasProfileField(state.productType) && !hasProfileField(state.useCase)) {
+    missing.push("product_or_use_case");
+  } else if (!hasAnyConstraint(state)) {
+    missing.push("budget_or_feature");
   }
 
   return missing;
 };
 
 const buildTargetedQuestion = (missingField: MissingField, state: SystemState): string => {
-  const product = hasProfileField(state.productType) ? state.productType : "device";
-
-  if (missingField === "budget") {
-    return `What's your max budget for this ${product}?`;
+  if (missingField === "product_or_use_case") {
+    return "What should we hunt for first, and what matters most (gaming, battery, portability, creator work, etc.)?";
   }
 
-  if (missingField === "cpu") {
-    return `What CPU tier do you want for this ${product} (for example i7/Ryzen 7 or better)?`;
-  }
-
-  return `Do you care more about GPU power or display quality for this ${product}, and what's your minimum (for example RTX 4070 or OLED)?`;
+  const product = hasProfileField(state.productType) ? state.productType : "setup";
+  return `Give me either your budget or 1-2 must-have specs for this ${product} and I’ll start the scrape.`;
 };
 
 const buildQueryFromState = (state: SystemState, userMessage: string): string => {
@@ -375,7 +369,6 @@ const coerceModelDecision = ({
   );
 
   const missingFields = getMissingProfileFields(updatedSystemState);
-  const profileComplete = missingFields.length === 0;
   const isCasualMessage = CASUAL_PATTERN.test(userMessage.trim());
   const hasSearchSignal =
     SEARCH_REQUEST_PATTERN.test(userMessage) ||
@@ -384,6 +377,7 @@ const coerceModelDecision = ({
   const explicitlyAskedToSearch = EXPLICIT_SEARCH_PATTERN.test(userMessage);
   const hasProductContext =
     hasProfileField(updatedSystemState.productType) || PRODUCT_PATTERN.test(userMessage);
+  const searchReady = hasSearchReadySpecs(updatedSystemState, userMessage);
   const queryForKeywordsRaw =
     typeof parsed.queryForKeywords === "string" && parsed.queryForKeywords.trim()
       ? parsed.queryForKeywords.trim()
@@ -401,7 +395,7 @@ const coerceModelDecision = ({
         intent: "INTENT_INTERVIEW",
         shouldStartSearch: false,
         assistantMessage:
-          "I can do the head-to-head once we have products on the table. Give me your budget, CPU target, and GPU or screen priority so I can pull contenders.",
+          "I can do the head-to-head once we have products on the table. Tell me the product type and budget, and I will pull contenders first.",
         updatedSystemState,
         queryForKeywords: null,
       };
@@ -416,7 +410,7 @@ const coerceModelDecision = ({
     };
   }
 
-  if (explicitlyAskedToSearch && hasProductContext && hasAnyConstraint(updatedSystemState)) {
+  if (explicitlyAskedToSearch && hasProductContext && searchReady) {
     return {
       intent: "INTENT_SEARCH",
       shouldStartSearch: true,
@@ -427,26 +421,20 @@ const coerceModelDecision = ({
     };
   }
 
-  if (profileComplete && !isCasualMessage && (intent === "INTENT_SEARCH" || hasSearchSignal)) {
+  if (
+    !isCasualMessage &&
+    (intent === "INTENT_SEARCH" || hasSearchSignal) &&
+    hasProductContext &&
+    searchReady
+  ) {
     return {
       intent: "INTENT_SEARCH",
       shouldStartSearch: true,
-      assistantMessage: assistantMessage || "Specs are clear. Pulling the best options now.",
+      assistantMessage:
+        assistantMessage || "On it. I will maximize specs for your budget and pull top picks.",
       updatedSystemState,
       queryForKeywords:
         queryForKeywordsRaw || buildQueryFromState(updatedSystemState, userMessage),
-    };
-  }
-
-  if (profileComplete) {
-    return {
-      intent: "INTENT_INTERVIEW",
-      shouldStartSearch: false,
-      assistantMessage:
-        assistantMessage ||
-        "I have your profile locked in. If you want a fresh pull, add any new spec and I will run it.",
-      updatedSystemState,
-      queryForKeywords: null,
     };
   }
 
@@ -455,14 +443,16 @@ const coerceModelDecision = ({
       intent: "INTENT_INTERVIEW",
       shouldStartSearch: false,
       assistantMessage:
-        assistantMessage ||
-        "Anytime. When you're ready, send your budget, CPU target, and GPU or screen preference.",
+        assistantMessage || "Anytime. Drop what you want next and I will scout the strongest options.",
       updatedSystemState,
       queryForKeywords: null,
     };
   }
 
-  const targetedQuestion = buildTargetedQuestion(missingFields[0], updatedSystemState);
+  const targetedQuestion = buildTargetedQuestion(
+    missingFields[0] ?? "product_or_use_case",
+    updatedSystemState,
+  );
 
   return {
     intent: "INTENT_INTERVIEW",

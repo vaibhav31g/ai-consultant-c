@@ -43,6 +43,14 @@ type AssistantTurnApiResponse = {
   queryForKeywords: string | null;
 };
 
+type RedditSentimentResponse = {
+  top_complaints: string[];
+  community_verdict: string;
+  sentiment_score: number;
+  has_signal: boolean;
+  matched_posts: number;
+};
+
 const DEFAULT_SYSTEM_STATE: SystemState = {
   budget: null,
   screen: null,
@@ -136,6 +144,27 @@ const isAssistantTurnApiResponse = (
   );
 };
 
+const isRedditSentimentResponse = (
+  value: unknown,
+): value is RedditSentimentResponse => {
+  if (!value || typeof value !== "object") {
+    return false;
+  }
+
+  const candidate = value as Partial<RedditSentimentResponse>;
+
+  return (
+    Array.isArray(candidate.top_complaints) &&
+    candidate.top_complaints.every((item) => typeof item === "string") &&
+    typeof candidate.community_verdict === "string" &&
+    typeof candidate.sentiment_score === "number" &&
+    Number.isFinite(candidate.sentiment_score) &&
+    typeof candidate.has_signal === "boolean" &&
+    typeof candidate.matched_posts === "number" &&
+    Number.isFinite(candidate.matched_posts)
+  );
+};
+
 const safeParseJson = async (response: Response): Promise<unknown> => {
   try {
     return await response.json();
@@ -214,6 +243,56 @@ const selectRecommendedProducts = (
   }
 
   return scrapedData.slice(0, 3);
+};
+
+const formatRedditStreetCred = (payload: RedditSentimentResponse): string => {
+  const complaints =
+    payload.top_complaints.length > 0
+      ? payload.top_complaints.map((item) => `- ${item}`).join("\n")
+      : "- No significant community issues reported yet.";
+
+  const boundedScore = Math.max(1, Math.min(10, Math.round(payload.sentiment_score || 0)));
+
+  return [
+    "#### Reddit Street Cred",
+    `**Community verdict:** ${payload.community_verdict}`,
+    `**Sentiment score:** ${boundedScore}/10`,
+    `**Matched Reddit posts:** ${Math.max(0, Math.round(payload.matched_posts))}`,
+    "**Top complaints:**",
+    complaints,
+  ].join("\n");
+};
+
+const appendRedditBelowProducts = (
+  recommendationText: string,
+  entries: { product: AmazonScrapeResult; signal: RedditSentimentResponse }[],
+): string => {
+  let withReddit = recommendationText;
+  const notInsertedBlocks: string[] = [];
+
+  for (const entry of entries) {
+    const asin = entry.product.asin.toUpperCase();
+    const block = formatRedditStreetCred(entry.signal);
+    const linkPattern = new RegExp(
+      `(\\[View on Amazon\\]\\(https:\\/\\/amazon\\.ca\\/dp\\/${asin}\\))`,
+      "i",
+    );
+
+    if (linkPattern.test(withReddit)) {
+      withReddit = withReddit.replace(linkPattern, `$1\n\n${block}`);
+      continue;
+    }
+
+    notInsertedBlocks.push(`### ${entry.product.title}\n${block}`);
+  }
+
+  if (notInsertedBlocks.length > 0) {
+    withReddit = [withReddit, "", "## Reddit Street Cred", ...notInsertedBlocks].join(
+      "\n\n",
+    );
+  }
+
+  return withReddit;
 };
 
 export default function Home() {
@@ -435,6 +514,27 @@ export default function Home() {
     return payload.data;
   };
 
+  const requestRedditSentiment = async (
+    modelName: string,
+  ): Promise<RedditSentimentResponse> => {
+    const base = SCRAPER_API_BASE_URL.replace(/\/+$/, "");
+    const params = new URLSearchParams({ model_name: modelName });
+    const response = await fetch(`${base}/api/verify-sentiment?${params.toString()}`);
+    const payload = await safeParseJson(response);
+
+    if (!response.ok) {
+      throw new Error(
+        readErrorMessage(payload, "Failed to verify Reddit sentiment."),
+      );
+    }
+
+    if (!isRedditSentimentResponse(payload)) {
+      throw new Error("Reddit sentiment API returned an invalid response.");
+    }
+
+    return payload;
+  };
+
   const handleScrapeSuccess = async (scrapedData: AmazonScrapeResult[]) => {
     const currentQuery = pendingQueryRef.current;
 
@@ -475,6 +575,40 @@ export default function Home() {
       );
       if (recommendedProducts.length > 0) {
         setLastRecommendedItems(recommendedProducts);
+      }
+
+      const topWinners = (recommendedProducts.length > 0
+        ? recommendedProducts
+        : scrapedData.slice(0, 3)
+      ).slice(0, 3);
+
+      if (topWinners.length > 0) {
+        const redditResults = await Promise.allSettled(
+          topWinners.map(async (product) => ({
+            product,
+            signal: await requestRedditSentiment(product.title),
+          })),
+        );
+
+        const signalSections = redditResults
+          .filter(
+            (
+              result,
+            ): result is PromiseFulfilledResult<{
+              product: AmazonScrapeResult;
+              signal: RedditSentimentResponse;
+            }> => result.status === "fulfilled",
+          )
+          .map((result) => result.value)
+          .filter((entry) => entry.signal.has_signal);
+
+        if (signalSections.length > 0) {
+          const withStreetCred = appendRedditBelowProducts(
+            recommendationText,
+            signalSections,
+          );
+          replaceAssistantMessage(assistantMessageId, withStreetCred);
+        }
       }
     } catch (requestError) {
       const message =
@@ -538,7 +672,7 @@ export default function Home() {
         if (candidateProductsForAnalyze.length === 0) {
           const fallbackMessage =
             turn.assistantMessage.trim() ||
-            "I need products on the table before I can compare them. Give me budget, CPU, and GPU or screen preference so I can pull options.";
+            "I need products on the table before I can compare them. Give me the product type and your budget so I can pull options.";
           setMessages((prev) => [
             ...prev,
             {

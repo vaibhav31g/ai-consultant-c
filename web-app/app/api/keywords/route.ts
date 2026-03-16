@@ -32,6 +32,8 @@ Rules:
 - Remove conversational filler: "I want", "Can you find", "Looking for", etc.
 - Keep important constraints and specs when available: budget, OLED, RTX 4080, 32GB, 16-inch, etc.
 - Prefer a focused keyword string (roughly 4-10 terms).
+- Keep budget intent explicit using terms like "under $X" or "around $X" when a budget is provided.
+- Prefer modern/current-generation hardware terms unless the user explicitly asks for older generations.
 - Output ONLY the keywords, separated by spaces. Nothing else—no quotes, bullets, or explanation.`;
 
 const buildStateContext = (
