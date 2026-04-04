@@ -28,6 +28,7 @@ type SystemState = {
   cpu: string | null;
   os: string | null;
   extras: string[];
+  preferenceProbePending: boolean;
 };
 
 type AssistantTurnRequestBody = {
@@ -60,6 +61,7 @@ const DEFAULT_SYSTEM_STATE: SystemState = {
   cpu: null,
   os: null,
   extras: [],
+  preferenceProbePending: false,
 };
 
 const ANALYZE_REQUEST_PATTERN =
@@ -79,7 +81,7 @@ const ORCHESTRATOR_SYSTEM_PROMPT = [
   "Output STRICT JSON only. No markdown, no commentary.",
   "Always update the profile state from the user's latest message.",
   "Return this exact JSON shape:",
-  '{"intent":"INTENT_SEARCH|INTENT_INTERVIEW|INTENT_ANALYZE","assistantMessage":"string","updatedSystemState":{"budget":string|null,"screen":string|null,"ram":string|null,"size":string|null,"storage":string|null,"productType":string|null,"useCase":string|null,"brand":string|null,"gpu":string|null,"cpu":string|null,"os":string|null,"extras":string[]},"queryForKeywords":string|null}.',
+  '{"intent":"INTENT_SEARCH|INTENT_INTERVIEW|INTENT_ANALYZE","assistantMessage":"string","updatedSystemState":{"budget":string|null,"screen":string|null,"ram":string|null,"size":string|null,"storage":string|null,"productType":string|null,"useCase":string|null,"brand":string|null,"gpu":string|null,"cpu":string|null,"os":string|null,"extras":string[],"preferenceProbePending":boolean},"queryForKeywords":string|null}.',
   "Classification rules:",
   "- INTENT_SEARCH: user provided new specs or constraints to find products.",
   "- INTENT_INTERVIEW: user wants a product but still lacks key specs.",
@@ -130,14 +132,30 @@ const normalizeExtras = (value: unknown, fallback: string[] = []): string[] => {
   return [...unique].slice(0, 12);
 };
 
-const mergeSystemState = (base: SystemState, patch: unknown): SystemState => {
+type MergeSystemStateOptions = {
+  allowProbeFromPatch?: boolean;
+};
+
+const mergeSystemState = (
+  base: SystemState,
+  patch: unknown,
+  options: MergeSystemStateOptions = {},
+): SystemState => {
+  const allowProbeFromPatch = options.allowProbeFromPatch === true;
+
   if (!patch || typeof patch !== "object") {
-    return { ...base, extras: [...base.extras] };
+    return {
+      ...base,
+      extras: [...base.extras],
+      preferenceProbePending: base.preferenceProbePending,
+    };
   }
 
   const raw = patch as Record<string, unknown>;
 
-  const pickField = (key: keyof Omit<SystemState, "extras">): string | null => {
+  const pickField = (
+    key: keyof Omit<SystemState, "extras" | "preferenceProbePending">,
+  ): string | null => {
     if (!(key in raw)) {
       return base[key];
     }
@@ -152,6 +170,12 @@ const mergeSystemState = (base: SystemState, patch: unknown): SystemState => {
 
   const extras =
     "extras" in raw ? normalizeExtras(raw.extras, base.extras) : [...base.extras];
+  const preferenceProbePending =
+    allowProbeFromPatch &&
+    "preferenceProbePending" in raw &&
+    typeof raw.preferenceProbePending === "boolean"
+      ? raw.preferenceProbePending
+      : base.preferenceProbePending;
 
   return {
     budget: pickField("budget"),
@@ -166,6 +190,8 @@ const mergeSystemState = (base: SystemState, patch: unknown): SystemState => {
     cpu: pickField("cpu"),
     os: pickField("os"),
     extras,
+    // This flag is controlled by deterministic server logic, not model output.
+    preferenceProbePending,
   };
 };
 
@@ -276,6 +302,26 @@ const hasAnyConstraint = (state: SystemState): boolean =>
 const hasSearchReadySpecs = (state: SystemState, userMessage: string): boolean =>
   hasAnyConstraint(state) || SPEC_SIGNAL_PATTERN.test(userMessage);
 
+const hasDetailedPreferenceSpecs = (state: SystemState): boolean =>
+  hasProfileField(state.gpu) ||
+  hasProfileField(state.cpu) ||
+  hasProfileField(state.screen) ||
+  hasProfileField(state.ram) ||
+  hasProfileField(state.storage) ||
+  hasProfileField(state.size) ||
+  hasProfileField(state.brand) ||
+  hasProfileField(state.os) ||
+  state.extras.length > 0;
+
+const withPreferenceProbePending = (
+  state: SystemState,
+  preferenceProbePending: boolean,
+): SystemState => ({
+  ...state,
+  extras: [...state.extras],
+  preferenceProbePending,
+});
+
 const getMissingProfileFields = (state: SystemState): MissingField[] => {
   const missing: MissingField[] = [];
 
@@ -366,6 +412,7 @@ const coerceModelDecision = ({
   const updatedSystemState = mergeSystemState(
     currentState,
     parsed.updatedSystemState ?? null,
+    { allowProbeFromPatch: false },
   );
 
   const missingFields = getMissingProfileFields(updatedSystemState);
@@ -378,6 +425,7 @@ const coerceModelDecision = ({
   const hasProductContext =
     hasProfileField(updatedSystemState.productType) || PRODUCT_PATTERN.test(userMessage);
   const searchReady = hasSearchReadySpecs(updatedSystemState, userMessage);
+  const hasDetailedPreferences = hasDetailedPreferenceSpecs(updatedSystemState);
   const queryForKeywordsRaw =
     typeof parsed.queryForKeywords === "string" && parsed.queryForKeywords.trim()
       ? parsed.queryForKeywords.trim()
@@ -396,7 +444,7 @@ const coerceModelDecision = ({
         shouldStartSearch: false,
         assistantMessage:
           "I can do the head-to-head once we have products on the table. Tell me the product type and budget, and I will pull contenders first.",
-        updatedSystemState,
+        updatedSystemState: withPreferenceProbePending(updatedSystemState, false),
         queryForKeywords: null,
       };
     }
@@ -405,7 +453,42 @@ const coerceModelDecision = ({
       intent,
       shouldStartSearch: false,
       assistantMessage: assistantMessage || "Here is the deal.",
-      updatedSystemState,
+      updatedSystemState: withPreferenceProbePending(updatedSystemState, false),
+      queryForKeywords: null,
+    };
+  }
+
+  if (
+    updatedSystemState.preferenceProbePending &&
+    !isCasualMessage &&
+    hasProductContext &&
+    searchReady
+  ) {
+    return {
+      intent: "INTENT_SEARCH",
+      shouldStartSearch: true,
+      assistantMessage: hasDetailedPreferences
+        ? "Perfect, got your preferences. Pulling options now."
+        : "Got it. Pulling options with your current budget and product target.",
+      updatedSystemState: withPreferenceProbePending(updatedSystemState, false),
+      queryForKeywords:
+        queryForKeywordsRaw || buildQueryFromState(updatedSystemState, userMessage),
+    };
+  }
+
+  if (
+    hasProductContext &&
+    hasSearchReadySpecs(updatedSystemState, userMessage) &&
+    !hasDetailedPreferences &&
+    (explicitlyAskedToSearch || intent === "INTENT_SEARCH" || hasSearchSignal) &&
+    !updatedSystemState.preferenceProbePending
+  ) {
+    return {
+      intent: "INTENT_INTERVIEW",
+      shouldStartSearch: false,
+      assistantMessage:
+        "I can start now. Any preference before I scrape, like GPU, screen, CPU, RAM, or brand? If not, say no preference and I’ll run it.",
+      updatedSystemState: withPreferenceProbePending(updatedSystemState, true),
       queryForKeywords: null,
     };
   }
@@ -415,7 +498,7 @@ const coerceModelDecision = ({
       intent: "INTENT_SEARCH",
       shouldStartSearch: true,
       assistantMessage: assistantMessage || "Starting the scrape with your current specs.",
-      updatedSystemState,
+      updatedSystemState: withPreferenceProbePending(updatedSystemState, false),
       queryForKeywords:
         queryForKeywordsRaw || buildQueryFromState(updatedSystemState, userMessage),
     };
@@ -432,7 +515,7 @@ const coerceModelDecision = ({
       shouldStartSearch: true,
       assistantMessage:
         assistantMessage || "On it. I will maximize specs for your budget and pull top picks.",
-      updatedSystemState,
+      updatedSystemState: withPreferenceProbePending(updatedSystemState, false),
       queryForKeywords:
         queryForKeywordsRaw || buildQueryFromState(updatedSystemState, userMessage),
     };
@@ -488,7 +571,11 @@ export async function POST(request: Request) {
     const recentMessages = (body.recentMessages ?? []).slice(-10);
     const candidateProducts = body.candidateProducts ?? [];
     const hasProductsInContext = candidateProducts.length > 0;
-    const currentState = mergeSystemState(DEFAULT_SYSTEM_STATE, body.systemState ?? null);
+    const currentState = mergeSystemState(
+      DEFAULT_SYSTEM_STATE,
+      body.systemState ?? null,
+      { allowProbeFromPatch: true },
+    );
 
     const { text } = await generateText({
       model: google("gemini-2.5-flash"),

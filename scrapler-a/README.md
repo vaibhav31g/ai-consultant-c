@@ -20,29 +20,26 @@ uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 - `GET /health`
 - `GET /scrape?keywords=gaming+laptop&limit=48`
 - `GET /scrape?keywords=gaming+laptop&limit=48&refresh=true` (bypass cache)
+- `GET /scrape?keywords=gaming+laptop&limit=48&debug=true` (include ranking/filter diagnostics)
 
-## Scraping Behavior (mirrors extension parser + backend relevance layer)
+## Scraping Behavior
 
-- First tries a browser-like HTTP fetch with the same "human" headers used by
-  the extension background worker.
-- Parses raw HTML using a DOM-style path (`BeautifulSoup`) similar to the
-  extension's `DOMParser` strategy.
-- Parses search cards using selectors first: `[data-component-type="s-search-result"][data-asin]`.
-- Normalizes price from `.a-offscreen` first, then whole/fraction fallback.
-- Canonicalizes product URL to `https://www.amazon.ca/dp/{ASIN}`.
-- Dedupes by ASIN and caps to one full Amazon page (`PAGE_SIZE = 48`).
-- Uses regex fallback parsing if selector parsing is incomplete/empty.
-- Falls back to Scrapling `StealthyFetcher` only if direct HTTP parsing does not
-  return usable results.
-- Detects Amazon bot-block page text and returns HTTP `429`.
-- Applies deterministic relevance ranking per query (keyword/spec coverage, budget
-  sensitivity, accessory de-prioritization for non-accessory searches).
-- Applies budget-aware ranking banding around detected cap (targets roughly
-  `~85%` to `~115%` of budget first, then relaxes only if inventory is too thin).
-- De-prioritizes older GPU generations (including RTX 40-series and older) unless
-  explicitly requested in the query.
-- Uses a short-lived on-disk cache (`6h` TTL) keyed by normalized query for more
-  consistent results across app sessions.
+- Builds 3-4 query variants from the user's constraints and scrapes up to 2
+  Amazon search pages per variant.
+- Tries browser-like HTTP fetches first, then falls back to Scrapling
+  `StealthyFetcher` when Amazon serves sparse markup or blocks the direct path.
+- Parses search cards with selector parsing first and regex fallback second.
+- Dedupes by ASIN across all query variants/pages before ranking.
+- Enriches top candidates with Amazon product-detail scraping to pull structured
+  specs such as display type, GPU model, RAM, storage, size, and refresh rate.
+- Applies deterministic filters before the LLM sees results:
+  - Budget target plus a hard cap at `110%` of budget.
+  - Hard rejects items above the hard cap.
+  - Treats `<= budget` as preferred and `budget < price <= 110%` as stretch.
+  - Honors explicit `OLED` and `RTX` must-have constraints, preferring strict
+    matches before unknown-spec fallbacks.
+- Uses GPU tier scoring instead of blanket penalties for RTX 40-series parts.
+- Caches only ranked results that pass a minimum quality threshold.
 
 Response shape:
 
@@ -53,9 +50,27 @@ Response shape:
       "asin": "B0XXXXXXXX",
       "title": "Product title",
       "price": "$1299.99",
-      "url": "https://amazon.ca/dp/B0XXXXXXXX"
+      "url": "https://amazon.ca/dp/B0XXXXXXXX",
+      "specs": {
+        "display_type": "OLED",
+        "gpu_model": "RTX 4070"
+      },
+      "match_flags": {
+        "budget_zone": "in_budget",
+        "strict_match": true
+      },
+      "score_breakdown": {
+        "score": 141.2
+      },
+      "fallback_level": "strict"
     }
-  ]
+  ],
+  "debug": {
+    "query_profile": {
+      "target_budget": 3000.0,
+      "hard_cap": 3300.0
+    }
+  }
 }
 ```
 

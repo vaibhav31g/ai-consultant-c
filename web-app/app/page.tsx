@@ -33,6 +33,7 @@ type SystemState = {
   cpu: string | null;
   os: string | null;
   extras: string[];
+  preferenceProbePending: boolean;
 };
 
 type AssistantTurnApiResponse = {
@@ -64,6 +65,7 @@ const DEFAULT_SYSTEM_STATE: SystemState = {
   cpu: null,
   os: null,
   extras: [],
+  preferenceProbePending: false,
 };
 
 const makeId = () => `${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -119,7 +121,8 @@ const isSystemState = (value: unknown): value is SystemState => {
     isNullableString(candidate.cpu) &&
     isNullableString(candidate.os) &&
     Array.isArray(candidate.extras) &&
-    candidate.extras.every((item) => typeof item === "string")
+    candidate.extras.every((item) => typeof item === "string") &&
+    typeof candidate.preferenceProbePending === "boolean"
   );
 };
 

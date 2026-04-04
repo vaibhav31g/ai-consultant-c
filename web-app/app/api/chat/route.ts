@@ -30,6 +30,7 @@ type ChatRequestBody = {
     cpu?: string | null;
     os?: string | null;
     extras?: string[];
+    preferenceProbePending?: boolean;
   };
 };
 

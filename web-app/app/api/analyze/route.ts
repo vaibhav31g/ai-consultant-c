@@ -30,6 +30,7 @@ type AnalyzeRequestBody = {
     cpu?: string | null;
     os?: string | null;
     extras?: string[];
+    preferenceProbePending?: boolean;
   };
 };
 

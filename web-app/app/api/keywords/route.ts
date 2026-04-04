@@ -17,6 +17,7 @@ type KeywordsRequestBody = {
     cpu?: string | null;
     os?: string | null;
     extras?: string[];
+    preferenceProbePending?: boolean;
   };
 };
 
