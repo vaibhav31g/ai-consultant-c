@@ -389,48 +389,117 @@ const resolveMentionedProducts = (
   return products.slice(0, 3);
 };
 
+const REDDIT_SPEC_STOP_PATTERN =
+  /^(?:rtx|gtx|intel|amd|nvidia|geforce|core|ryzen|windows|ssd|ram|ddr\d|wi-?fi|bluetooth|ips|oled|mini-?led|uhd|qhd|fhd|wqxga|\d{2,3}hz|\d+(?:gb|tb)|backlit|rgb|\d{3,4}p)$/i;
+
+const REDDIT_DROP_TOKENS = new Set([
+  "amazon", "bundle", "computer", "desktop", "fhd", "gaming", "geforce",
+  "inch", "inches", "laptop", "new", "notebook", "pc", "qhd", "screen",
+  "series", "wqxga", "with", "for", "the", "and",
+]);
+
+const sanitizeTitleForReddit = (title: string): string => {
+  const cleaned = title
+    .replace(/[\[\]()|,:]+/g, " ")
+    .replace(/["'`]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const tokens = cleaned.split(" ");
+  const kept: string[] = [];
+
+  for (const raw of tokens) {
+    const bare = raw.replace(/^[.,]+|[.,]+$/g, "");
+    const lower = bare.toLowerCase();
+    if (!lower) continue;
+    if (REDDIT_SPEC_STOP_PATTERN.test(lower)) break;
+    if (REDDIT_DROP_TOKENS.has(lower)) continue;
+    if (/^\d+(?:gb|tb)$/i.test(lower)) break;
+    if (/^\d{2,3}hz$/i.test(lower)) break;
+    if (/^\d{3,4}p$/i.test(lower)) break;
+    if (kept.some((k) => k.toLowerCase() === lower)) continue;
+    kept.push(bare);
+    if (kept.length >= 6) break;
+  }
+
+  const result = kept.join(" ").trim();
+  return result.slice(0, 150) || title.slice(0, 150);
+};
+
+const hasUsableRedditSignal = (signal: RedditSentimentResponse): boolean =>
+  signal.has_signal ||
+  Boolean(signal.summary_paragraph?.trim()) ||
+  signal.top_complaints.length > 0 ||
+  signal.matched_posts >= 2;
+
 const formatRedditParagraph = (payload: RedditSentimentResponse): string => {
-  const summary = payload.summary_paragraph?.trim();
-  if (!summary) {
+  const {
+    sentiment_score: score,
+    top_complaints: complaints,
+    summary_paragraph: backendSummary,
+    matched_subreddits: subreddits,
+    top_post_url: postUrl,
+  } = payload;
+
+  const subredditLabel =
+    subreddits && subreddits.length > 0
+      ? subreddits.slice(0, 2).map((s) => `r/${s}`).join(" and ")
+      : "Reddit";
+
+  let paragraph = "";
+
+  if (backendSummary?.trim()) {
+    const cleaned = backendSummary
+      .trim()
+      .replace(/^reddit (?:chatter|feedback) on the .+? is /i, "Owners across " + subredditLabel + " say it's ");
+    paragraph = cleaned;
+  } else if (complaints.length > 0) {
+    const complaintList = complaints
+      .slice(0, 2)
+      .map((c) => c.toLowerCase())
+      .join(" and ");
+    paragraph =
+      score >= 7
+        ? `Generally well-received across ${subredditLabel}, though ${complaintList} come up occasionally.`
+        : score <= 4
+          ? `Owners on ${subredditLabel} flag ${complaintList} as recurring pain points — worth checking before you buy.`
+          : `Mixed feelings on ${subredditLabel} — some owners are happy, but ${complaintList} keep showing up in threads.`;
+  } else {
     return "";
   }
 
-  return `> **Reddit take:** ${summary}`;
+  if (postUrl) {
+    paragraph += ` ([community discussion](${postUrl}))`;
+  }
+
+  return paragraph;
 };
 
-const appendRedditBelowProducts = (
+const appendRedditSection = (
   recommendationText: string,
   entries: { product: AmazonScrapeResult; signal: RedditSentimentResponse }[],
 ): string => {
-  let withReddit = recommendationText;
-  const notInsertedBlocks: string[] = [];
+  const blocks: string[] = [];
 
   for (const entry of entries) {
-    const asin = entry.product.asin.toUpperCase();
-    const block = formatRedditParagraph(entry.signal);
-    if (!block) {
-      continue;
-    }
-    const linkPattern = new RegExp(
-      `(\\[View on Amazon\\]\\(https:\\/\\/amazon\\.ca\\/dp\\/${asin}\\))`,
-      "i",
-    );
+    const paragraph = formatRedditParagraph(entry.signal);
+    if (!paragraph) continue;
 
-    if (linkPattern.test(withReddit)) {
-      withReddit = withReddit.replace(linkPattern, `$1\n\n${block}`);
-      continue;
-    }
-
-    notInsertedBlocks.push(`### ${entry.product.title}\n${block}`);
+    const shortName = sanitizeTitleForReddit(entry.product.title);
+    blocks.push(`**${shortName}** — ${paragraph}`);
   }
 
-  if (notInsertedBlocks.length > 0) {
-    withReddit = [withReddit, "", ...notInsertedBlocks].join(
-      "\n\n",
-    );
-  }
+  if (blocks.length === 0) return recommendationText;
 
-  return withReddit;
+  return [
+    recommendationText,
+    "",
+    "---",
+    "",
+    "**What the community says**",
+    "",
+    ...blocks,
+  ].join("\n");
 };
 
 export default function Home() {
@@ -655,9 +724,13 @@ export default function Home() {
   const requestRedditSentiment = async (
     modelName: string,
   ): Promise<RedditSentimentResponse> => {
+    const sanitized = sanitizeTitleForReddit(modelName);
     const base = SCRAPER_API_BASE_URL.replace(/\/+$/, "");
-    const params = new URLSearchParams({ model_name: modelName });
-    const response = await fetch(`${base}/api/verify-sentiment?${params.toString()}`);
+    const params = new URLSearchParams({ model_name: sanitized });
+
+    const response = await fetch(
+      `${base}/api/verify-sentiment?${params.toString()}`,
+    );
     const payload = await safeParseJson(response);
 
     if (!response.ok) {
@@ -701,12 +774,14 @@ export default function Home() {
         ...messages,
         { id: assistantMessageId, role: "assistant" as const, content: "" },
       ];
+
       const recommendationText = await requestConsultantResponse(
         currentQuery,
         scrapedData,
         assistantMessageId,
         messagesAtScrapeTime,
       );
+
       const recommendedProducts = selectRecommendedProducts(
         recommendationText,
         scrapedData,
@@ -722,11 +797,22 @@ export default function Home() {
 
       if (topWinners.length > 0) {
         const redditResults = await Promise.allSettled(
-          topWinners.map(async (product) => ({
-            product,
-            signal: await requestRedditSentiment(product.title),
-          })),
+          topWinners.map(async (product, index) => {
+            if (index > 0) {
+              await new Promise((r) => setTimeout(r, index * 1500));
+            }
+            return {
+              product,
+              signal: await requestRedditSentiment(product.title),
+            };
+          }),
         );
+
+        for (const result of redditResults) {
+          if (result.status === "rejected") {
+            console.warn("[Reddit sentiment] request failed:", result.reason);
+          }
+        }
 
         const signalSections = redditResults
           .filter(
@@ -738,14 +824,14 @@ export default function Home() {
             }> => result.status === "fulfilled",
           )
           .map((result) => result.value)
-          .filter((entry) => entry.signal.has_signal);
+          .filter((entry) => hasUsableRedditSignal(entry.signal));
 
         if (signalSections.length > 0) {
-          const withStreetCred = appendRedditBelowProducts(
+          const withCommunity = appendRedditSection(
             recommendationText,
             signalSections,
           );
-          replaceAssistantMessage(assistantMessageId, withStreetCred);
+          replaceAssistantMessage(assistantMessageId, withCommunity);
         }
       }
     } catch (requestError) {
