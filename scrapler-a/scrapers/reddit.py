@@ -1,15 +1,24 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import re
+import time
 from collections import Counter
 from dataclasses import dataclass
+from pathlib import Path
+from tempfile import gettempdir
 from typing import Any, Dict, List, Optional, Pattern, Tuple
 from urllib.parse import quote_plus
 
 logger = logging.getLogger(__name__)
+
+_REDDIT_CACHE_FILE = Path(gettempdir()) / "scrapler_reddit_sentiment_cache.json"
+_REDDIT_CACHE_TTL = 60 * 60  # 1 hour
+_REDDIT_CACHE_MAX = 100
+_REDDIT_CACHE_LOCK = asyncio.Lock()
 
 import httpx
 from bs4 import BeautifulSoup
@@ -475,6 +484,64 @@ def _extract_reddit_posts_from_html(html: str) -> List[Dict[str, Any]]:
             if len(posts) >= 8:
                 break
 
+    if len(posts) < 5:
+        for result_link in soup.select("div.search-result-link, div.search-result"):
+            title_el = result_link.select_one("a.search-title")
+            if not title_el:
+                title_el = result_link.select_one("a.may-blank[href*='/comments/']")
+            if not title_el:
+                continue
+
+            title = _clean_text(title_el.get_text(" ", strip=True))
+            href = title_el.get("href", "")
+
+            score_el = result_link.select_one("span.search-score")
+            score_hint = _clean_text(score_el.get_text(" ", strip=True)) if score_el else ""
+
+            comments_el = result_link.select_one("a.search-comments")
+            comments_hint = _clean_text(comments_el.get_text(" ", strip=True)) if comments_el else ""
+
+            subreddit_el = result_link.select_one("a.search-subreddit-link")
+            subreddit_hint = _clean_text(subreddit_el.get_text(" ", strip=True)) if subreddit_el else ""
+
+            push_post(title, href, score_hint, comments_hint, subreddit_hint)
+            if len(posts) >= 8:
+                break
+
+    if len(posts) < 5:
+        for thing in soup.select("div.thing[data-fullname]"):
+            title_el = thing.select_one("a.title, a.search-title, a.may-blank[href*='/comments/']")
+            if not title_el:
+                continue
+
+            title = _clean_text(title_el.get_text(" ", strip=True))
+            href = title_el.get("href", "")
+
+            score_el = thing.select_one("span.search-score, div.score, span.score")
+            score_hint = _clean_text(score_el.get_text(" ", strip=True)) if score_el else ""
+
+            comments_el = thing.select_one("a.comments, a.search-comments, a.bylink")
+            comments_hint = _clean_text(comments_el.get_text(" ", strip=True)) if comments_el else ""
+
+            subreddit_el = thing.select_one("a.search-subreddit-link, a[href^='/r/']")
+            subreddit_hint = _clean_text(subreddit_el.get_text(" ", strip=True)) if subreddit_el else ""
+
+            push_post(title, href, score_hint, comments_hint, subreddit_hint)
+            if len(posts) >= 8:
+                break
+
+    if len(posts) < 5:
+        for link in soup.select("a[href*='/comments/']"):
+            href = link.get("href", "")
+            if "/comments/" not in href:
+                continue
+            title = _clean_text(link.get_text(" ", strip=True))
+            if not title or len(title) < 8:
+                continue
+            push_post(title, href)
+            if len(posts) >= 8:
+                break
+
     posts.sort(key=lambda item: (item["score"], item["comment_count"]), reverse=True)
     return posts[:8]
 
@@ -609,6 +676,18 @@ def _extract_thread_comments_from_html(html: str, limit: int = 10) -> List[str]:
         add_comment(node.get_text(" ", strip=True))
         if len(comments) >= limit:
             break
+
+    if len(comments) < limit:
+        for comment_div in soup.select("div.comment div.md, div.thing.comment div.md"):
+            add_comment(comment_div.get_text(" ", strip=True))
+            if len(comments) >= limit:
+                break
+
+    if len(comments) < limit:
+        for entry_div in soup.select("div.entry div.md"):
+            add_comment(entry_div.get_text(" ", strip=True))
+            if len(comments) >= limit:
+                break
 
     return comments[:limit]
 
@@ -854,6 +933,67 @@ def _build_reddit_signal_response(
     )
 
 
+def _normalize_reddit_cache_key(value: str) -> str:
+    return " ".join(value.lower().split())
+
+
+def _load_reddit_cache() -> Dict[str, Any]:
+    if not _REDDIT_CACHE_FILE.exists():
+        return {}
+    try:
+        raw = json.loads(_REDDIT_CACHE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _save_reddit_cache(cache_data: Dict[str, Any]) -> None:
+    try:
+        _REDDIT_CACHE_FILE.write_text(
+            json.dumps(cache_data, ensure_ascii=True, separators=(",", ":")),
+            encoding="utf-8",
+        )
+    except Exception:
+        return
+
+
+def _get_cached_reddit_response(cache_key: str) -> Optional["RedditSentimentResponse"]:
+    cache_data = _load_reddit_cache()
+    entry = cache_data.get(cache_key)
+    if not isinstance(entry, dict):
+        return None
+    created_at = entry.get("created_at")
+    if not isinstance(created_at, (int, float)):
+        return None
+    if time.time() - float(created_at) > _REDDIT_CACHE_TTL:
+        return None
+    data = entry.get("data")
+    if not isinstance(data, dict):
+        return None
+    try:
+        return RedditSentimentResponse(**data)
+    except Exception:
+        return None
+
+
+def _store_reddit_cache(cache_key: str, response: "RedditSentimentResponse") -> None:
+    cache_data = _load_reddit_cache()
+    cache_data[cache_key] = {
+        "created_at": time.time(),
+        "data": response.model_dump(),
+    }
+    if len(cache_data) > _REDDIT_CACHE_MAX:
+        sorted_entries = sorted(
+            cache_data.items(),
+            key=lambda e: float(e[1].get("created_at", 0.0))
+            if isinstance(e[1], dict)
+            else 0.0,
+        )
+        for stale_key, _ in sorted_entries[: len(cache_data) - _REDDIT_CACHE_MAX]:
+            cache_data.pop(stale_key, None)
+    _save_reddit_cache(cache_data)
+
+
 @reddit_router.get("/api/verify-sentiment", response_model=RedditSentimentResponse)
 async def verify_reddit_sentiment(
     model_name: str = Query(..., min_length=2, max_length=200),
@@ -861,6 +1001,13 @@ async def verify_reddit_sentiment(
     query = model_name.strip()
     if not query:
         raise HTTPException(status_code=400, detail="model_name cannot be empty")
+
+    cache_key = _normalize_reddit_cache_key(query)
+    async with _REDDIT_CACHE_LOCK:
+        cached_response = _get_cached_reddit_response(cache_key)
+    if cached_response is not None:
+        logger.info("Reddit cache hit for %r", cache_key)
+        return cached_response
 
     context = _build_product_context(query)
     posts: List[Dict[str, Any]] = []
@@ -897,16 +1044,23 @@ async def verify_reddit_sentiment(
                     disable_resources=False,
                 )
                 search_html = _get_page_html(page)
+                logger.info(
+                    "StealthyFetcher search HTML (%d chars) preview: %.300s",
+                    len(search_html),
+                    search_html[:300].replace("\n", " "),
+                )
             except Exception as stealth_exc:
                 logger.warning("Reddit StealthyFetcher search failed for %r: %s", reddit_query, stealth_exc)
                 search_html = ""
 
-        posts = _rank_reddit_posts(_extract_reddit_posts_from_html(search_html), context)
+        raw_html_posts = _extract_reddit_posts_from_html(search_html)
+        logger.info("HTML parser extracted %d raw posts for query %r", len(raw_html_posts), reddit_query)
+        posts = _rank_reddit_posts(raw_html_posts, context)
         if posts:
             break
 
     if not posts:
-        return RedditSentimentResponse(
+        no_signal = RedditSentimentResponse(
             top_complaints=[],
             community_verdict=NO_REDDIT_SIGNAL_MESSAGE,
             sentiment_score=0,
@@ -917,6 +1071,9 @@ async def verify_reddit_sentiment(
             matched_subreddits=[],
             top_post_url=None,
         )
+        async with _REDDIT_CACHE_LOCK:
+            _store_reddit_cache(cache_key, no_signal)
+        return no_signal
 
     async def fetch_comments_for_post(post: Dict[str, Any]) -> List[str]:
         post_url = _clean_text(str(post.get("url", "")))
@@ -952,6 +1109,11 @@ async def verify_reddit_sentiment(
                 disable_resources=False,
             )
             thread_html = _get_page_html(page)
+            logger.info(
+                "StealthyFetcher comments HTML (%d chars) preview: %.300s",
+                len(thread_html),
+                thread_html[:300].replace("\n", " "),
+            )
             return _extract_thread_comments_from_html(thread_html, limit=12)
         except Exception as exc:
             logger.warning("Reddit StealthyFetcher comments failed for %s: %s", post_url, exc)
@@ -970,4 +1132,9 @@ async def verify_reddit_sentiment(
         comments.extend(batch[:8])
 
     corpus_texts = [str(post["title"]) for post in posts[:5]] + comments[:24]
-    return _build_reddit_signal_response(context, posts, corpus_texts)
+    response = _build_reddit_signal_response(context, posts, corpus_texts)
+
+    async with _REDDIT_CACHE_LOCK:
+        _store_reddit_cache(cache_key, response)
+
+    return response

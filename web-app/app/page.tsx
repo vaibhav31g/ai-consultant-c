@@ -479,27 +479,36 @@ const appendRedditSection = (
   recommendationText: string,
   entries: { product: AmazonScrapeResult; signal: RedditSentimentResponse }[],
 ): string => {
-  const blocks: string[] = [];
+  let result = recommendationText;
+  const orphaned: string[] = [];
 
   for (const entry of entries) {
     const paragraph = formatRedditParagraph(entry.signal);
     if (!paragraph) continue;
 
-    const shortName = sanitizeTitleForReddit(entry.product.title);
-    blocks.push(`**${shortName}** — ${paragraph}`);
+    const asin = entry.product.asin.toUpperCase();
+    const block = `\n\n> **What the community says:** ${paragraph}`;
+
+    const linkPattern = new RegExp(
+      `(\\[View on Amazon\\]\\(https:\\/\\/amazon\\.ca\\/dp\\/${asin}\\))`,
+      "i",
+    );
+
+    if (linkPattern.test(result)) {
+      result = result.replace(linkPattern, `$1${block}`);
+    } else {
+      const shortName = sanitizeTitleForReddit(entry.product.title);
+      orphaned.push(
+        `**${shortName}**\n\n> **What the community says:** ${paragraph}`,
+      );
+    }
   }
 
-  if (blocks.length === 0) return recommendationText;
+  if (orphaned.length > 0) {
+    result = [result, "", "---", "", ...orphaned].join("\n");
+  }
 
-  return [
-    recommendationText,
-    "",
-    "---",
-    "",
-    "**What the community says**",
-    "",
-    ...blocks,
-  ].join("\n");
+  return result;
 };
 
 export default function Home() {
