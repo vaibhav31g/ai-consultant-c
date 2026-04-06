@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import re
 from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Pattern, Tuple
 from urllib.parse import quote_plus
+
+logger = logging.getLogger(__name__)
 
 import httpx
 from bs4 import BeautifulSoup
@@ -16,7 +19,7 @@ from scrapling.fetchers import StealthyFetcher
 
 reddit_router = APIRouter()
 
-REDDIT_BASE_URL = "https://www.reddit.com"
+REDDIT_BASE_URL = "https://old.reddit.com"
 NO_REDDIT_SIGNAL_MESSAGE = "No significant community issues reported yet."
 REDDIT_TOKEN_PATTERN = re.compile(r"[a-z0-9][a-z0-9.+/#-]*", re.IGNORECASE)
 REDDIT_BROWSER_HEADERS = {
@@ -814,19 +817,6 @@ def _build_reddit_signal_response(
     praises = _extract_top_praises(corpus_texts)
     sentiment_score = _compute_sentiment_score(posts, corpus_texts)
 
-    top_engagement = sum(
-        int(post.get("score", 0) or 0) + int(post.get("comment_count", 0) or 0)
-        for post in posts[:3]
-    )
-    comment_count = max(0, len(corpus_texts) - min(len(posts), 5))
-    high_confidence_post = bool(posts and float(posts[0].get("match_score", 0.0) or 0.0) >= 115.0)
-    has_signal = high_confidence_post and (
-        bool(complaints)
-        or bool(praises)
-        or comment_count >= 3
-        or top_engagement >= 45
-    )
-
     matched_subreddits = [
         subreddit
         for subreddit in dict.fromkeys(
@@ -835,26 +825,27 @@ def _build_reddit_signal_response(
     ]
     top_post_url = _clean_text(str(posts[0].get("url", ""))) if posts else None
 
-    if not has_signal:
-        return RedditSentimentResponse(
-            top_complaints=[],
-            community_verdict=NO_REDDIT_SIGNAL_MESSAGE,
-            sentiment_score=0,
-            has_signal=False,
-            matched_posts=len(posts),
-            summary_paragraph=None,
-            matched_model=context.sanitized_model,
-            matched_subreddits=matched_subreddits,
-            top_post_url=top_post_url or None,
-        )
-
     verdict = _build_community_verdict(complaints, sentiment_score)
     summary_paragraph = _build_summary_paragraph(context, praises, complaints, sentiment_score)
+
+    top_engagement = sum(
+        int(post.get("score", 0) or 0) + int(post.get("comment_count", 0) or 0)
+        for post in posts[:3]
+    )
+    comment_count = max(0, len(corpus_texts) - min(len(posts), 5))
+    high_confidence_post = bool(posts and float(posts[0].get("match_score", 0.0) or 0.0) >= 50.0)
+    has_signal = high_confidence_post and (
+        bool(complaints)
+        or bool(praises)
+        or comment_count >= 3
+        or top_engagement >= 45
+    )
+
     return RedditSentimentResponse(
         top_complaints=complaints,
         community_verdict=verdict,
         sentiment_score=sentiment_score,
-        has_signal=bool(summary_paragraph),
+        has_signal=has_signal,
         matched_posts=len(posts),
         summary_paragraph=summary_paragraph,
         matched_model=context.sanitized_model,
@@ -881,7 +872,8 @@ async def verify_reddit_sentiment(
         try:
             payload = await _fetch_json(json_search_url, REDDIT_JSON_HEADERS)
             posts = _rank_reddit_posts(_extract_reddit_posts_from_json(payload), context)
-        except Exception:
+        except Exception as exc:
+            logger.warning("Reddit JSON search failed for %r: %s", reddit_query, exc)
             posts = []
 
         if posts:
@@ -891,7 +883,8 @@ async def verify_reddit_sentiment(
         search_html = ""
         try:
             search_html = await _fetch_raw_html(html_search_url, REDDIT_BROWSER_HEADERS)
-        except Exception:
+        except Exception as exc:
+            logger.warning("Reddit HTML search failed for %r: %s", reddit_query, exc)
             try:
                 page = await asyncio.to_thread(
                     StealthyFetcher.fetch,
@@ -904,7 +897,8 @@ async def verify_reddit_sentiment(
                     disable_resources=False,
                 )
                 search_html = _get_page_html(page)
-            except Exception:
+            except Exception as stealth_exc:
+                logger.warning("Reddit StealthyFetcher search failed for %r: %s", reddit_query, stealth_exc)
                 search_html = ""
 
         posts = _rank_reddit_posts(_extract_reddit_posts_from_html(search_html), context)
@@ -935,16 +929,16 @@ async def verify_reddit_sentiment(
             comments = _extract_thread_comments_from_json(payload, limit=12)
             if comments:
                 return comments
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Reddit JSON comments failed for %s: %s", post_url, exc)
 
         try:
             thread_html = await _fetch_raw_html(post_url, REDDIT_BROWSER_HEADERS)
             comments = _extract_thread_comments_from_html(thread_html, limit=12)
             if comments:
                 return comments
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Reddit HTML comments failed for %s: %s", post_url, exc)
 
         try:
             page = await asyncio.to_thread(
@@ -959,10 +953,11 @@ async def verify_reddit_sentiment(
             )
             thread_html = _get_page_html(page)
             return _extract_thread_comments_from_html(thread_html, limit=12)
-        except Exception:
+        except Exception as exc:
+            logger.warning("Reddit StealthyFetcher comments failed for %s: %s", post_url, exc)
             return []
 
-    top_posts = posts[:3]
+    top_posts = posts[:1]
     comments_by_post = await asyncio.gather(
         *(fetch_comments_for_post(post) for post in top_posts),
         return_exceptions=True,
@@ -970,6 +965,7 @@ async def verify_reddit_sentiment(
     comments: List[str] = []
     for batch in comments_by_post:
         if isinstance(batch, Exception):
+            logger.warning("Comment fetch raised exception: %s", batch)
             continue
         comments.extend(batch[:8])
 
