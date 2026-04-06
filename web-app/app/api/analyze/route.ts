@@ -144,6 +144,7 @@ const ANALYZE_SYSTEM_PROMPT = [
   "Rule 3: Pick a winner. If the user compares multiple items, explicitly crown one absolute winner based on the user's stated preferences.",
   "Rule 4: Ground in reality. Explicitly mention meaningful differences and performance implications associated with these specific models (for example Legion vs Predator style tradeoffs).",
   "Rule 5: Prefer newer hardware generations by default; treat older generations as lower priority unless budget or user request forces it.",
+  "Rule 6: Repeat the Amazon affiliate link for every recommended product you actually discuss, and never invent or omit a link for a discussed product.",
   "Be concise, direct, and practical. Use markdown.",
   "Never output raw source URLs.",
 ].join(" ");
@@ -194,6 +195,9 @@ export async function POST(request: Request) {
         "- Start with: Here is the deal,",
         "- Give a blunt head-to-head comparison.",
         "- Mention each product by name and call out performance/value differences.",
+        "- For every product you discuss, include exactly one line in this exact format with that product's ASIN: [View on Amazon](https://amazon.ca/dp/{ASIN})",
+        "- If only one product is being discussed, include only that one Amazon link.",
+        "- If multiple products are being compared, include link lines only for the products actually discussed.",
         "- Explicitly crown one winner with a line that starts with: Winner:",
       ].join("\n"),
     });

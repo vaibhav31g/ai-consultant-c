@@ -264,6 +264,131 @@ const selectRecommendedProducts = (
   return scrapedData.slice(0, 3);
 };
 
+const PRODUCT_REFERENCE_STOP_WORDS = new Set([
+  "gaming",
+  "laptop",
+  "notebook",
+  "geforce",
+  "nvidia",
+  "intel",
+  "amd",
+  "core",
+  "ultra",
+  "ryzen",
+  "rtx",
+  "ram",
+  "ssd",
+  "tb",
+  "gb",
+  "fhd",
+  "qhd",
+  "wqxga",
+  "oled",
+  "ips",
+  "screen",
+  "display",
+  "windows",
+  "inch",
+  "with",
+  "for",
+]);
+
+const tokenizeReferenceText = (value: string): string[] =>
+  value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+
+const extractProductReferenceTokens = (product: AmazonScrapeResult): string[] => {
+  const rawTokens = tokenizeReferenceText(product.title);
+  const brandToken = rawTokens[0] ?? "";
+  const filtered = rawTokens.filter((token) => {
+    if (/^\d+$/.test(token)) {
+      return false;
+    }
+    if (PRODUCT_REFERENCE_STOP_WORDS.has(token)) {
+      return false;
+    }
+    if (token.length < 3 && token !== brandToken) {
+      return false;
+    }
+    return true;
+  });
+
+  return Array.from(new Set(filtered)).slice(0, 8);
+};
+
+const resolveMentionedProducts = (
+  userQuery: string,
+  products: AmazonScrapeResult[],
+): AmazonScrapeResult[] => {
+  if (products.length <= 1) {
+    return products.slice(0, 1);
+  }
+
+  const normalizedQuery = userQuery.toLowerCase();
+  const ordinalPatterns = [
+    { index: 0, pattern: /\b(?:first|1st)\b/ },
+    { index: 1, pattern: /\b(?:second|2nd)\b/ },
+    { index: 2, pattern: /\b(?:third|3rd)\b/ },
+  ];
+  const ordinalMatches = ordinalPatterns
+    .filter(({ pattern, index }) => pattern.test(normalizedQuery) && products[index])
+    .map(({ index }) => products[index]);
+
+  if (ordinalMatches.length > 0) {
+    return ordinalMatches;
+  }
+
+  const queryTokens = tokenizeReferenceText(userQuery).filter(
+    (token) =>
+      !PRODUCT_REFERENCE_STOP_WORDS.has(token) &&
+      !/^\d+$/.test(token) &&
+      token.length >= 2,
+  );
+
+  if (queryTokens.length === 0) {
+    return products.slice(0, 3);
+  }
+
+  const scored = products
+    .map((product) => {
+      const referenceTokens = extractProductReferenceTokens(product);
+      const tokenSet = new Set(referenceTokens);
+      const matchedTokens = queryTokens.filter((token) => tokenSet.has(token)).length;
+      const alias = referenceTokens.slice(0, 2).join(" ");
+      const aliasBonus = alias && normalizedQuery.includes(alias) ? 2 : 0;
+
+      return {
+        product,
+        score: matchedTokens + aliasBonus,
+      };
+    })
+    .filter((entry) => entry.score > 0)
+    .sort((left, right) => right.score - left.score);
+
+  if (scored.length === 0) {
+    return products.slice(0, 3);
+  }
+
+  if (scored.length === 1) {
+    return [scored[0].product];
+  }
+
+  if (scored[0].score > scored[1].score) {
+    return [scored[0].product];
+  }
+
+  const asksForComparison = /\b(compare|vs\.?|versus|and|between)\b/.test(normalizedQuery);
+  if (asksForComparison) {
+    return scored.map((entry) => entry.product).slice(0, 3);
+  }
+
+  return products.slice(0, 3);
+};
+
 const formatRedditParagraph = (payload: RedditSentimentResponse): string => {
   const summary = payload.summary_paragraph?.trim();
   if (!summary) {
@@ -698,6 +823,11 @@ export default function Home() {
           return;
         }
 
+        const resolvedProductsForAnalyze = resolveMentionedProducts(
+          userMessage,
+          candidateProductsForAnalyze,
+        );
+
         const assistantMessageId = makeId();
         setMessages((prev) => [
           ...prev,
@@ -710,7 +840,7 @@ export default function Home() {
 
         const analysis = await requestAnalyzeResponse(
           userMessage,
-          candidateProductsForAnalyze,
+          resolvedProductsForAnalyze,
           historyWithUser,
         );
         replaceAssistantMessage(assistantMessageId, analysis);
