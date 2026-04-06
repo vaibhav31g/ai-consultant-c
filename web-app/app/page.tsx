@@ -50,6 +50,10 @@ type RedditSentimentResponse = {
   sentiment_score: number;
   has_signal: boolean;
   matched_posts: number;
+  summary_paragraph?: string | null;
+  matched_model?: string | null;
+  matched_subreddits?: string[];
+  top_post_url?: string | null;
 };
 
 const DEFAULT_SYSTEM_STATE: SystemState = {
@@ -164,7 +168,19 @@ const isRedditSentimentResponse = (
     Number.isFinite(candidate.sentiment_score) &&
     typeof candidate.has_signal === "boolean" &&
     typeof candidate.matched_posts === "number" &&
-    Number.isFinite(candidate.matched_posts)
+    Number.isFinite(candidate.matched_posts) &&
+    (candidate.summary_paragraph === undefined ||
+      candidate.summary_paragraph === null ||
+      typeof candidate.summary_paragraph === "string") &&
+    (candidate.matched_model === undefined ||
+      candidate.matched_model === null ||
+      typeof candidate.matched_model === "string") &&
+    (candidate.top_post_url === undefined ||
+      candidate.top_post_url === null ||
+      typeof candidate.top_post_url === "string") &&
+    (candidate.matched_subreddits === undefined ||
+      (Array.isArray(candidate.matched_subreddits) &&
+        candidate.matched_subreddits.every((item) => typeof item === "string")))
   );
 };
 
@@ -248,22 +264,13 @@ const selectRecommendedProducts = (
   return scrapedData.slice(0, 3);
 };
 
-const formatRedditStreetCred = (payload: RedditSentimentResponse): string => {
-  const complaints =
-    payload.top_complaints.length > 0
-      ? payload.top_complaints.map((item) => `- ${item}`).join("\n")
-      : "- No significant community issues reported yet.";
+const formatRedditParagraph = (payload: RedditSentimentResponse): string => {
+  const summary = payload.summary_paragraph?.trim();
+  if (!summary) {
+    return "";
+  }
 
-  const boundedScore = Math.max(1, Math.min(10, Math.round(payload.sentiment_score || 0)));
-
-  return [
-    "#### Reddit Street Cred",
-    `**Community verdict:** ${payload.community_verdict}`,
-    `**Sentiment score:** ${boundedScore}/10`,
-    `**Matched Reddit posts:** ${Math.max(0, Math.round(payload.matched_posts))}`,
-    "**Top complaints:**",
-    complaints,
-  ].join("\n");
+  return `> **Reddit take:** ${summary}`;
 };
 
 const appendRedditBelowProducts = (
@@ -275,7 +282,10 @@ const appendRedditBelowProducts = (
 
   for (const entry of entries) {
     const asin = entry.product.asin.toUpperCase();
-    const block = formatRedditStreetCred(entry.signal);
+    const block = formatRedditParagraph(entry.signal);
+    if (!block) {
+      continue;
+    }
     const linkPattern = new RegExp(
       `(\\[View on Amazon\\]\\(https:\\/\\/amazon\\.ca\\/dp\\/${asin}\\))`,
       "i",
@@ -290,7 +300,7 @@ const appendRedditBelowProducts = (
   }
 
   if (notInsertedBlocks.length > 0) {
-    withReddit = [withReddit, "", "## Reddit Street Cred", ...notInsertedBlocks].join(
+    withReddit = [withReddit, "", ...notInsertedBlocks].join(
       "\n\n",
     );
   }
