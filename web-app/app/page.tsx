@@ -56,6 +56,23 @@ type RedditSentimentResponse = {
   top_post_url?: string | null;
 };
 
+type YouTubeReviewResponse = {
+  has_signal: boolean;
+  matched_model?: string | null;
+  video_title?: string | null;
+  video_url?: string | null;
+  channel_name?: string | null;
+  reviewer_consensus?: string | null;
+  specific_flaw?: string | null;
+};
+
+type ProductSignalEntry = {
+  product: AmazonScrapeResult;
+  redditParagraph?: string;
+  youtubeParagraph?: string;
+  debugParagraphs?: string[];
+};
+
 const DEFAULT_SYSTEM_STATE: SystemState = {
   budget: null,
   screen: null,
@@ -181,6 +198,38 @@ const isRedditSentimentResponse = (
     (candidate.matched_subreddits === undefined ||
       (Array.isArray(candidate.matched_subreddits) &&
         candidate.matched_subreddits.every((item) => typeof item === "string")))
+  );
+};
+
+const isYouTubeReviewResponse = (
+  value: unknown,
+): value is YouTubeReviewResponse => {
+  if (!value || typeof value !== "object") {
+    return false;
+  }
+
+  const candidate = value as Partial<YouTubeReviewResponse>;
+
+  return (
+    typeof candidate.has_signal === "boolean" &&
+    (candidate.matched_model === undefined ||
+      candidate.matched_model === null ||
+      typeof candidate.matched_model === "string") &&
+    (candidate.video_title === undefined ||
+      candidate.video_title === null ||
+      typeof candidate.video_title === "string") &&
+    (candidate.video_url === undefined ||
+      candidate.video_url === null ||
+      typeof candidate.video_url === "string") &&
+    (candidate.channel_name === undefined ||
+      candidate.channel_name === null ||
+      typeof candidate.channel_name === "string") &&
+    (candidate.reviewer_consensus === undefined ||
+      candidate.reviewer_consensus === null ||
+      typeof candidate.reviewer_consensus === "string") &&
+    (candidate.specific_flaw === undefined ||
+      candidate.specific_flaw === null ||
+      typeof candidate.specific_flaw === "string")
   );
 };
 
@@ -432,6 +481,11 @@ const hasUsableRedditSignal = (signal: RedditSentimentResponse): boolean =>
   signal.top_complaints.length > 0 ||
   signal.matched_posts >= 2;
 
+const hasUsableYouTubeSignal = (signal: YouTubeReviewResponse): boolean =>
+  signal.has_signal &&
+  Boolean(signal.reviewer_consensus?.trim()) &&
+  Boolean(signal.specific_flaw?.trim());
+
 const formatRedditParagraph = (payload: RedditSentimentResponse): string => {
   const {
     sentiment_score: score,
@@ -475,19 +529,45 @@ const formatRedditParagraph = (payload: RedditSentimentResponse): string => {
   return paragraph;
 };
 
-const appendRedditSection = (
+const formatYouTubeParagraph = (payload: YouTubeReviewResponse): string => {
+  const consensus = payload.reviewer_consensus?.trim();
+  const flaw = payload.specific_flaw?.trim();
+
+  if (!consensus || !flaw) {
+    return "";
+  }
+
+  let paragraph = `${consensus} Biggest reviewer gripe: ${flaw}`;
+
+  if (payload.video_url) {
+    paragraph += ` ([watch review](${payload.video_url}))`;
+  }
+
+  return paragraph;
+};
+
+const appendProductSignalSections = (
   recommendationText: string,
-  entries: { product: AmazonScrapeResult; signal: RedditSentimentResponse }[],
+  entries: ProductSignalEntry[],
 ): string => {
   let result = recommendationText;
   const orphaned: string[] = [];
 
   for (const entry of entries) {
-    const paragraph = formatRedditParagraph(entry.signal);
-    if (!paragraph) continue;
+    const blocks: string[] = [];
+    if (entry.redditParagraph) {
+      blocks.push(`> **What the community says:** ${entry.redditParagraph}`);
+    }
+    if (entry.youtubeParagraph) {
+      blocks.push(`> **What reviewers say:** ${entry.youtubeParagraph}`);
+    }
+    if (entry.debugParagraphs && entry.debugParagraphs.length > 0) {
+      blocks.push(...entry.debugParagraphs.map((paragraph) => `> **Debug:** ${paragraph}`));
+    }
+    if (blocks.length === 0) continue;
 
     const asin = entry.product.asin.toUpperCase();
-    const block = `\n\n> **What the community says:** ${paragraph}`;
+    const block = `\n\n${blocks.join("\n\n")}`;
 
     const linkPattern = new RegExp(
       `(\\[View on Amazon\\]\\(https:\\/\\/amazon\\.ca\\/dp\\/${asin}\\))`,
@@ -498,9 +578,7 @@ const appendRedditSection = (
       result = result.replace(linkPattern, `$1${block}`);
     } else {
       const shortName = sanitizeTitleForReddit(entry.product.title);
-      orphaned.push(
-        `**${shortName}**\n\n> **What the community says:** ${paragraph}`,
-      );
+      orphaned.push(`**${shortName}**\n\n${blocks.join("\n\n")}`);
     }
   }
 
@@ -755,6 +833,28 @@ export default function Home() {
     return payload;
   };
 
+  const requestYouTubeReview = async (
+    modelName: string,
+  ): Promise<YouTubeReviewResponse> => {
+    const sanitized = sanitizeTitleForReddit(modelName);
+    const params = new URLSearchParams({ model_name: sanitized });
+
+    const response = await fetch(`/api/youtube-review?${params.toString()}`);
+    const payload = await safeParseJson(response);
+
+    if (!response.ok) {
+      throw new Error(
+        readErrorMessage(payload, "Failed to verify YouTube review signal."),
+      );
+    }
+
+    if (!isYouTubeReviewResponse(payload)) {
+      throw new Error("YouTube review API returned an invalid response.");
+    }
+
+    return payload;
+  };
+
   const handleScrapeSuccess = async (scrapedData: AmazonScrapeResult[]) => {
     const currentQuery = pendingQueryRef.current;
 
@@ -805,38 +905,92 @@ export default function Home() {
       ).slice(0, 3);
 
       if (topWinners.length > 0) {
-        const redditResults = await Promise.allSettled(
+        const verificationResults = await Promise.allSettled(
           topWinners.map(async (product, index) => {
             if (index > 0) {
               await new Promise((r) => setTimeout(r, index * 1500));
             }
+
+            const [redditResult, youtubeResult] = await Promise.allSettled([
+              requestRedditSentiment(product.title),
+              requestYouTubeReview(product.title),
+            ]);
+
             return {
               product,
-              signal: await requestRedditSentiment(product.title),
+              redditResult,
+              youtubeResult,
             };
           }),
         );
 
-        for (const result of redditResults) {
+        for (const result of verificationResults) {
           if (result.status === "rejected") {
-            console.warn("[Reddit sentiment] request failed:", result.reason);
+            console.warn("[Signal verification] request failed:", result.reason);
           }
         }
 
-        const signalSections = redditResults
+        const signalSections = verificationResults
           .filter(
             (
               result,
             ): result is PromiseFulfilledResult<{
               product: AmazonScrapeResult;
-              signal: RedditSentimentResponse;
+              redditResult: PromiseSettledResult<RedditSentimentResponse>;
+              youtubeResult: PromiseSettledResult<YouTubeReviewResponse>;
             }> => result.status === "fulfilled",
           )
-          .map((result) => result.value)
-          .filter((entry) => hasUsableRedditSignal(entry.signal));
+          .map((result) => {
+            const { product, redditResult, youtubeResult } = result.value;
+
+            if (redditResult.status === "rejected") {
+              console.warn(
+                "[Reddit sentiment] request failed:",
+                redditResult.reason,
+              );
+            }
+            if (youtubeResult.status === "rejected") {
+              console.warn(
+                "[YouTube review] request failed:",
+                youtubeResult.reason,
+              );
+            }
+
+            const debugParagraphs: string[] = [];
+            if (
+              process.env.NODE_ENV !== "production" &&
+              youtubeResult.status === "rejected"
+            ) {
+              const reason =
+                youtubeResult.reason instanceof Error
+                  ? youtubeResult.reason.message
+                  : String(youtubeResult.reason);
+              debugParagraphs.push(`YouTube review request failed: ${reason}`);
+            }
+
+            return {
+              product,
+              redditParagraph:
+                redditResult.status === "fulfilled" &&
+                hasUsableRedditSignal(redditResult.value)
+                  ? formatRedditParagraph(redditResult.value)
+                  : undefined,
+              youtubeParagraph:
+                youtubeResult.status === "fulfilled" &&
+                hasUsableYouTubeSignal(youtubeResult.value)
+                  ? formatYouTubeParagraph(youtubeResult.value)
+                  : undefined,
+              debugParagraphs,
+            };
+          })
+          .filter(
+            (entry) =>
+              Boolean(entry.redditParagraph?.trim()) ||
+              Boolean(entry.youtubeParagraph?.trim()),
+          );
 
         if (signalSections.length > 0) {
-          const withCommunity = appendRedditSection(
+          const withCommunity = appendProductSignalSections(
             recommendationText,
             signalSections,
           );

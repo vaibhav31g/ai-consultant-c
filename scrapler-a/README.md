@@ -21,6 +21,8 @@ uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 - `GET /scrape?keywords=gaming+laptop&limit=48`
 - `GET /scrape?keywords=gaming+laptop&limit=48&refresh=true` (bypass cache)
 - `GET /scrape?keywords=gaming+laptop&limit=48&debug=true` (include ranking/filter diagnostics)
+- `GET /api/verify-sentiment?model_name=Lenovo+Legion+5`
+- `GET /api/verify-youtube?model_name=Lenovo+Legion+5`
 
 ## Scraping Behavior
 

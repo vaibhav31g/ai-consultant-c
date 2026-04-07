@@ -3,3 +3,4 @@ uvicorn
 scrapling[fetchers]
 httpx
 beautifulsoup4
+youtube-transcript-api

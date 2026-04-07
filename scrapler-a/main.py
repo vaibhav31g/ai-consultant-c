@@ -18,6 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from scrapling.fetchers import StealthyFetcher
 from scrapers.reddit import reddit_router
+from scrapers.youtube import youtube_router
 
 PAGE_SIZE = 48
 MAX_SEARCH_PAGES = 2
@@ -171,6 +172,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.include_router(reddit_router)
+app.include_router(youtube_router)
 
 
 @dataclass(frozen=True)
