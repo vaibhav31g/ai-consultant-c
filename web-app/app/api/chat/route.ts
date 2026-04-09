@@ -169,6 +169,7 @@ export async function POST(request: Request) {
         "Prefer modern hardware generations by default. Treat older GPU generations (including RTX 40-series and below) as lower priority unless user explicitly asks for them or budget forces it.",
         "Do not turn this into an interview; only ask follow-up questions if absolutely necessary.",
         "Do not invent specs that are not present in the scraped data.",
+        "Never recommend duplicate laptop families. If two listings are the same base model with only differences in RAM, storage, CPU, GPU tier, seller bundle text, or punctuation, treat them as one laptop and pick only the single best variant.",
         "Do not output raw source URLs from the scraped JSON.",
         "Find the price of the product.",
         "You must include affiliate link line for all the recommended product. Use this EXACT format with no space or colon between the bracket and parenthesis (replace {ASIN} only): [View on Amazon](https://amazon.ca/dp/{ASIN})",
@@ -184,6 +185,7 @@ export async function POST(request: Request) {
         "- Start with a clear recommendation headline.",
         "- Mention why it wins (price/value/fit) using only available data. Also menyion the price of the product in the output.",
         "- Mention one caveat.",
+        "- Do not recommend two variants of the same base laptop family. If duplicates appear in the scraped data, keep only the strongest single variant.",
         "- Include exactly one line in this form for every recommended product (no space or colon between ] and (): [View on Amazon](https://amazon.ca/dp/{ASIN}) with the chosen product's ASIN.",
       ].join("\n"),
     });

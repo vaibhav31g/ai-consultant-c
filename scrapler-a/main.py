@@ -85,6 +85,86 @@ ACCESSORY_HINTS = {
     "stand",
     "sticker",
 }
+PRODUCT_FAMILY_STOPWORDS = {
+    "amd",
+    "backlit",
+    "bundle",
+    "computer",
+    "ddr4",
+    "ddr5",
+    "desktop",
+    "display",
+    "dock",
+    "docking",
+    "for",
+    "geforce",
+    "gaming",
+    "gen",
+    "graphics",
+    "hub",
+    "inch",
+    "inches",
+    "intel",
+    "keyboard",
+    "laptop",
+    "latest",
+    "led",
+    "memory",
+    "monitor",
+    "mouse",
+    "new",
+    "newest",
+    "notebook",
+    "nvidia",
+    "oled",
+    "pc",
+    "portable",
+    "prebuilt",
+    "processor",
+    "refurbished",
+    "renewed",
+    "rgb",
+    "screen",
+    "ssd",
+    "station",
+    "storage",
+    "webcam",
+    "windows",
+    "with",
+}
+PRODUCT_FAMILY_BOUNDARY_TOKENS = {
+    "amd",
+    "core",
+    "ddr4",
+    "ddr5",
+    "fhd",
+    "gaming",
+    "geforce",
+    "gtx",
+    "hz",
+    "intel",
+    "ips",
+    "laptop",
+    "lcd",
+    "notebook",
+    "nvidia",
+    "oled",
+    "qhd",
+    "ram",
+    "rtx",
+    "ryzen",
+    "screen",
+    "ssd",
+    "storage",
+    "tb",
+    "uhd",
+    "ultra",
+    "va",
+    "wqhd",
+    "wqxga",
+    "windows",
+    "with",
+}
 QUERY_STOPWORDS = {
     "a",
     "an",
@@ -126,7 +206,7 @@ QUERY_STOPWORDS = {
 CACHE_FILE = Path(gettempdir()) / "scrapler_amazon_ca_cache.json"
 CACHE_TTL_SECONDS = 60 * 60 * 6
 MAX_CACHE_ENTRIES = 350
-CACHE_ENTRY_VERSION = 5
+CACHE_ENTRY_VERSION = 6
 AMAZON_BROWSER_HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
@@ -287,6 +367,110 @@ def _dedupe_by_asin(items: Iterable[AmazonScrapeResult]) -> list[AmazonScrapeRes
         seen.add(asin)
         deduped.append(item)
     return deduped
+
+
+def _storage_capacity_gb(value: str | None) -> float:
+    if not value:
+        return 0.0
+    match = re.search(r"(\d+(?:\.\d+)?)\s*(tb|gb)", value, re.IGNORECASE)
+    if not match:
+        return 0.0
+    amount = float(match.group(1))
+    unit = match.group(2).lower()
+    return amount * 1024.0 if unit == "tb" else amount
+
+
+def _spec_value_score(item: AmazonScrapeResult) -> float:
+    specs = item.specs or {}
+    ram_value = 0.0
+    refresh_value = 0.0
+    ram_match = re.search(r"(\d{2,3})", str(specs.get("ram") or ""), re.IGNORECASE)
+    refresh_match = re.search(r"(\d{2,3})", str(specs.get("refresh_rate") or ""), re.IGNORECASE)
+
+    if ram_match:
+        ram_value = float(ram_match.group(1))
+    if refresh_match:
+        refresh_value = float(refresh_match.group(1))
+
+    score = _gpu_score_from_model(str(specs.get("gpu_model") or ""))
+    score += ram_value * 1.5
+    score += _storage_capacity_gb(str(specs.get("storage") or "")) / 128.0
+    score += refresh_value / 20.0
+    if str(specs.get("display_type") or "").upper() == "OLED":
+        score += 8.0
+    return round(score, 2)
+
+
+def _is_product_family_noise_token(token: str) -> bool:
+    if not token:
+        return True
+    if token in PRODUCT_FAMILY_STOPWORDS:
+        return True
+    if re.fullmatch(r"20\d{2}", token):
+        return True
+    if re.fullmatch(r"\d{3,}", token):
+        return True
+    if re.fullmatch(r"\d+(?:\.\d+)?(?:gb|tb|hz)", token):
+        return True
+    if re.fullmatch(r"(?:rtx|gtx|rx)\d{3,4}", token):
+        return True
+    if re.search(r"\d", token) and re.search(r"[a-z]", token) and len(token) > 5:
+        return True
+    return False
+
+
+def _is_product_family_boundary_token(token: str) -> bool:
+    if not token:
+        return True
+    if token in PRODUCT_FAMILY_BOUNDARY_TOKENS:
+        return True
+    if re.fullmatch(r"\d{2}\.\d+", token):
+        return True
+    if re.fullmatch(r"\d+(?:gb|tb|hz)", token):
+        return True
+    if re.fullmatch(r"(?:rtx|gtx|rx)\d{3,4}", token):
+        return True
+    if re.fullmatch(r"i[3579](?:[-/]?\d{3,5}[a-z]{0,3})?", token):
+        return True
+    if re.fullmatch(r"\d{3,5}(?:hx|hk|hs|h|u|g\d?|p|x)", token):
+        return True
+    return False
+
+
+def _extract_product_family_tokens(value: str) -> list[str]:
+    normalized = _clean_text(value.lower())
+    normalized = re.sub(r"[\[\]\(\)\{\},;:/|+]", " ", normalized)
+
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for token in _tokenize(normalized):
+        if tokens and _is_product_family_boundary_token(token):
+            break
+        if _is_product_family_noise_token(token):
+            continue
+        if token in seen:
+            continue
+        seen.add(token)
+        tokens.append(token)
+        if len(tokens) >= 6:
+            break
+    return tokens
+
+
+def _build_product_family_key(item: AmazonScrapeResult) -> str:
+    specs = item.specs or {}
+    best_tokens: list[str] = []
+    for source in (str(specs.get("detail_title") or ""), item.title):
+        if not isinstance(source, str) or not source.strip():
+            continue
+        tokens = _extract_product_family_tokens(source)
+        if len(tokens) >= 2:
+            return "::".join(tokens[:6])
+        if tokens and not best_tokens:
+            best_tokens = tokens
+    if best_tokens:
+        return "::".join(best_tokens[:6])
+    return item.asin.upper()
 
 
 def _parse_budget_number(fragment: str) -> float | None:
@@ -1032,6 +1216,75 @@ def _sort_key_for_candidate(candidate: CandidateEvaluation) -> tuple[Any, ...]:
     )
 
 
+def _sort_key_for_family_candidate(
+    candidate: CandidateEvaluation, profile: QueryProfile
+) -> tuple[Any, ...]:
+    price_key = candidate.price_value if candidate.price_value is not None else float("inf")
+    if profile.target_budget is None:
+        budget_rank = 0
+        budget_price_key = 0.0
+    elif candidate.price_value is None:
+        budget_rank = 2
+        budget_price_key = 0.0
+    elif candidate.within_budget:
+        budget_rank = 0
+        budget_price_key = -candidate.price_value
+    elif candidate.budget_zone == "stretch" and candidate.within_hard_cap:
+        budget_rank = 1
+        budget_price_key = -candidate.price_value
+    else:
+        budget_rank = 2
+        budget_price_key = price_key
+
+    return (
+        candidate.selection_bucket,
+        budget_rank,
+        budget_price_key,
+        -round(_spec_value_score(candidate.item), 3),
+        -round(candidate.gpu_score, 3),
+        -round(candidate.score, 3),
+        -candidate.matched_count,
+        price_key,
+        candidate.item.title.lower(),
+        candidate.item.asin,
+    )
+
+
+def _dedupe_by_product_family(
+    items: Iterable[AmazonScrapeResult], profile: QueryProfile
+) -> tuple[list[AmazonScrapeResult], dict[str, Any]]:
+    unique_items = _dedupe_by_asin(items)
+    grouped: dict[str, list[AmazonScrapeResult]] = {}
+    for item in unique_items:
+        grouped.setdefault(_build_product_family_key(item), []).append(item)
+
+    deduped: list[AmazonScrapeResult] = []
+    collapsed_groups: list[dict[str, Any]] = []
+    for family_key, family_items in grouped.items():
+        if len(family_items) == 1:
+            deduped.append(family_items[0])
+            continue
+
+        evaluations = [_evaluate_candidate(item, profile) for item in family_items]
+        winner = min(evaluations, key=lambda candidate: _sort_key_for_family_candidate(candidate, profile))
+        deduped.append(winner.item)
+        collapsed_groups.append(
+            {
+                "family_key": family_key,
+                "selected_asin": winner.item.asin,
+                "selected_price": winner.item.price,
+                "collapsed_asins": [item.asin for item in family_items],
+            }
+        )
+
+    return deduped, {
+        "input_count": len(unique_items),
+        "output_count": len(deduped),
+        "collapsed_group_count": len(collapsed_groups),
+        "collapsed_groups": collapsed_groups[:10],
+    }
+
+
 def _rank_results_for_query(
     query: str,
     items: Iterable[AmazonScrapeResult],
@@ -1249,7 +1502,9 @@ async def _finalize_scrape_results(
     retrieval_debug: dict[str, Any],
 ) -> ScrapeResponse:
     enriched_items = await _enrich_candidates(items)
-    ranked_items, evaluations, profile = _rank_results_for_query(query, enriched_items)
+    profile = _build_query_profile(query)
+    family_deduped_items, family_dedup_debug = _dedupe_by_product_family(enriched_items, profile)
+    ranked_items, evaluations, profile = _rank_results_for_query(query, family_deduped_items)
     limited_items = ranked_items[:limit]
 
     if limited_items and _should_cache_results(profile, evaluations):
@@ -1257,7 +1512,15 @@ async def _finalize_scrape_results(
 
     response = ScrapeResponse(data=limited_items)
     if debug_enabled:
-        response.debug = _build_debug_payload(profile, retrieval_debug, evaluations, limit)
+        response.debug = _build_debug_payload(
+            profile,
+            {
+                **retrieval_debug,
+                "family_dedup": family_dedup_debug,
+            },
+            evaluations,
+            limit,
+        )
     return response
 
 

@@ -21,6 +21,8 @@ def make_item(
     display_type: str | None = None,
     gpu_model: str | None = None,
     ram: str | None = None,
+    storage: str | None = None,
+    detail_title: str | None = None,
 ) -> main.AmazonScrapeResult:
     specs = {
         key: value
@@ -28,6 +30,8 @@ def make_item(
             "display_type": display_type,
             "gpu_model": gpu_model,
             "ram": ram,
+            "storage": storage,
+            "detail_title": detail_title,
         }.items()
         if value is not None
     }
@@ -121,6 +125,186 @@ class RankingTests(unittest.TestCase):
 
         ranked_asins = [item.asin for item in ranked_items]
         self.assertEqual(ranked_asins, ["FFFFFFFFFF"])
+
+
+class ProductFamilyDedupTests(unittest.TestCase):
+    def test_collapses_same_legion_family_despite_cpu_and_gpu_title_variants(self) -> None:
+        profile = main._build_query_profile("find me best gaming laptop under 3000 cad with an oled screen")
+        deduped_items, debug = main._dedupe_by_product_family(
+            [
+                make_item(
+                    "LEGION5070",
+                    'Lenovo Legion 5 15.1" WQXGA OLED 165Hz Gaming Laptop Intel Ultra 9 275HX NVIDIA GeForce RTX 5070 16GB DDR5 1TB SSD with 1TB docking station',
+                    "$2,979.00",
+                    display_type="OLED",
+                    gpu_model="RTX 5070",
+                    ram="16GB",
+                    storage="1TB",
+                ),
+                make_item(
+                    "LEGION5060",
+                    "Lenovo Legion 5 15.1'' WQXGA OLED 165Hz Gaming Laptop Intel i7-14700HX NVIDIA GeForce RTX 5060 16GB DDR5 1TB SSD with 1TB docking station",
+                    "$2,879.00",
+                    display_type="OLED",
+                    gpu_model="RTX 5060",
+                    ram="16GB",
+                    storage="1TB",
+                ),
+            ],
+            profile,
+        )
+
+        self.assertEqual([item.asin for item in deduped_items], ["LEGION5070"])
+        self.assertEqual(debug["collapsed_group_count"], 1)
+
+    def test_collapses_parenthetical_ram_and_bundle_fluff_into_same_family(self) -> None:
+        profile = main._build_query_profile("best gaming laptop under 3000 cad with an oled screen")
+        deduped_items, debug = main._dedupe_by_product_family(
+            [
+                make_item(
+                    "LEGIONBASE1",
+                    "Lenovo Legion 5 gaming laptop OLED RTX 5070 16GB RAM with 1TB docking station",
+                    "$2,979.00",
+                    display_type="OLED",
+                    gpu_model="RTX 5070",
+                    ram="16GB",
+                    storage="1TB",
+                    detail_title="Lenovo Legion 5",
+                ),
+                make_item(
+                    "LEGIONBASE2",
+                    "Lenovo Legion 5 (32GB RAM) gaming laptop OLED RTX 5070 1TB SSD",
+                    "$3,029.00",
+                    display_type="OLED",
+                    gpu_model="RTX 5070",
+                    ram="32GB",
+                    storage="1TB",
+                    detail_title="Lenovo Legion 5",
+                ),
+            ],
+            profile,
+        )
+
+        self.assertEqual([item.asin for item in deduped_items], ["LEGIONBASE1"])
+        self.assertEqual(debug["collapsed_group_count"], 1)
+
+    def test_keeps_highest_value_in_budget_variant_per_family(self) -> None:
+        profile = main._build_query_profile("gaming laptop under 2500 cad")
+        deduped_items, debug = main._dedupe_by_product_family(
+            [
+                make_item(
+                    "LEGION4060",
+                    "Lenovo Legion 5 gaming laptop 15.6 16GB RAM 512GB SSD RTX 4060",
+                    "$1,999.99",
+                    gpu_model="RTX 4060",
+                    ram="16GB",
+                    storage="512GB",
+                    detail_title="Lenovo Legion 5",
+                ),
+                make_item(
+                    "LEGION4070",
+                    "Lenovo Legion 5 gaming laptop 15.6 32GB RAM 1TB SSD RTX 4070",
+                    "$2,399.99",
+                    gpu_model="RTX 4070",
+                    ram="32GB",
+                    storage="1TB",
+                    detail_title="Lenovo Legion 5",
+                ),
+                make_item(
+                    "LEGION4080",
+                    "Lenovo Legion 5 gaming laptop 15.6 32GB RAM 1TB SSD RTX 4080",
+                    "$2,599.99",
+                    gpu_model="RTX 4080",
+                    ram="32GB",
+                    storage="1TB",
+                    detail_title="Lenovo Legion 5",
+                ),
+                make_item(
+                    "TUFA15AAAA",
+                    "ASUS TUF A15 gaming laptop 16GB RAM 512GB SSD RTX 4060",
+                    "$2,199.99",
+                    gpu_model="RTX 4060",
+                    ram="16GB",
+                    storage="512GB",
+                    detail_title="ASUS TUF A15",
+                ),
+            ],
+            profile,
+        )
+
+        deduped_asins = [item.asin for item in deduped_items]
+        self.assertEqual(len(deduped_asins), 2)
+        self.assertIn("LEGION4070", deduped_asins)
+        self.assertNotIn("LEGION4060", deduped_asins)
+        self.assertNotIn("LEGION4080", deduped_asins)
+        self.assertEqual(debug["collapsed_group_count"], 1)
+
+    def test_falls_back_to_best_stretch_variant_when_family_is_over_budget(self) -> None:
+        profile = main._build_query_profile("gaming laptop under 2000 cad")
+        deduped_items, _ = main._dedupe_by_product_family(
+            [
+                make_item(
+                    "LEGION4060A",
+                    "Lenovo Legion 5 gaming laptop 16GB RAM 512GB SSD RTX 4060",
+                    "$2,049.99",
+                    gpu_model="RTX 4060",
+                    ram="16GB",
+                    storage="512GB",
+                    detail_title="Lenovo Legion 5",
+                ),
+                make_item(
+                    "LEGION4070A",
+                    "Lenovo Legion 5 gaming laptop 32GB RAM 1TB SSD RTX 4070",
+                    "$2,179.99",
+                    gpu_model="RTX 4070",
+                    ram="32GB",
+                    storage="1TB",
+                    detail_title="Lenovo Legion 5",
+                ),
+            ],
+            profile,
+        )
+
+        self.assertEqual([item.asin for item in deduped_items], ["LEGION4070A"])
+
+    def test_keeps_distinct_product_families_separate(self) -> None:
+        profile = main._build_query_profile("gaming laptop under 2500 cad")
+        deduped_items, _ = main._dedupe_by_product_family(
+            [
+                make_item(
+                    "LEGION5PRO",
+                    "Lenovo Legion Pro 5 gaming laptop 32GB RAM 1TB SSD RTX 4070",
+                    "$2,399.99",
+                    gpu_model="RTX 4070",
+                    ram="32GB",
+                    storage="1TB",
+                    detail_title="Lenovo Legion Pro 5",
+                ),
+                make_item(
+                    "LEGION5SLM",
+                    "Lenovo Legion Slim 5 gaming laptop 16GB RAM 1TB SSD RTX 4060",
+                    "$2,199.99",
+                    gpu_model="RTX 4060",
+                    ram="16GB",
+                    storage="1TB",
+                    detail_title="Lenovo Legion Slim 5",
+                ),
+            ],
+            profile,
+        )
+
+        self.assertEqual({item.asin for item in deduped_items}, {"LEGION5PRO", "LEGION5SLM"})
+
+    def test_exact_asin_dedup_still_keeps_first_item(self) -> None:
+        deduped = main._dedupe_by_asin(
+            [
+                make_item("DUPLICATE1", "Lenovo Legion 5", "$1,999.99"),
+                make_item("duplicate1", "Lenovo Legion 5 updated listing", "$2,099.99"),
+            ]
+        )
+
+        self.assertEqual(len(deduped), 1)
+        self.assertEqual(deduped[0].title, "Lenovo Legion 5")
 
 
 if __name__ == "__main__":
