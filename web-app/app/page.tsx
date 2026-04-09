@@ -64,12 +64,12 @@ type YouTubeReviewResponse = {
   channel_name?: string | null;
   reviewer_consensus?: string | null;
   specific_flaw?: string | null;
+  reviewer_sentiment_score?: number | null;
 };
 
 type ProductSignalEntry = {
   product: AmazonScrapeResult;
-  redditParagraph?: string;
-  youtubeParagraph?: string;
+  fusionParagraph?: string;
   debugParagraphs?: string[];
 };
 
@@ -229,7 +229,11 @@ const isYouTubeReviewResponse = (
       typeof candidate.reviewer_consensus === "string") &&
     (candidate.specific_flaw === undefined ||
       candidate.specific_flaw === null ||
-      typeof candidate.specific_flaw === "string")
+      typeof candidate.specific_flaw === "string") &&
+    (candidate.reviewer_sentiment_score === undefined ||
+      candidate.reviewer_sentiment_score === null ||
+      (typeof candidate.reviewer_sentiment_score === "number" &&
+        Number.isFinite(candidate.reviewer_sentiment_score)))
   );
 };
 
@@ -486,6 +490,55 @@ const hasUsableYouTubeSignal = (signal: YouTubeReviewResponse): boolean =>
   Boolean(signal.reviewer_consensus?.trim()) &&
   Boolean(signal.specific_flaw?.trim());
 
+const clampSentimentScore = (value: number): number =>
+  Math.max(1, Math.min(10, Math.round(value)));
+
+const normalizeSentence = (value: string | null | undefined): string => {
+  const cleaned = value?.replace(/\s+/g, " ").trim() ?? "";
+  if (!cleaned) {
+    return "";
+  }
+
+  return /[.!?]$/.test(cleaned) ? cleaned : `${cleaned}.`;
+};
+
+const stripTrailingPunctuation = (value: string): string =>
+  value.trim().replace(/[.!?]+$/g, "");
+
+const lowerCaseFirst = (value: string): string =>
+  value ? value.charAt(0).toLowerCase() + value.slice(1) : value;
+
+const isMeaningfulYouTubeFlaw = (value: string | null | undefined): boolean => {
+  const cleaned = value?.trim() ?? "";
+  return (
+    Boolean(cleaned) &&
+    !/^No single recurring reviewer complaint stood out/i.test(cleaned)
+  );
+};
+
+const formatComplaintList = (complaints: string[]): string =>
+  complaints
+    .slice(0, 2)
+    .map((complaint) => lowerCaseFirst(stripTrailingPunctuation(complaint)))
+    .filter(Boolean)
+    .join(" and ");
+
+const buildSourceLinks = (
+  reddit?: RedditSentimentResponse,
+  youtube?: YouTubeReviewResponse,
+): string => {
+  const links: string[] = [];
+
+  if (youtube?.video_url) {
+    links.push(`[watch review](${youtube.video_url})`);
+  }
+  if (reddit?.top_post_url) {
+    links.push(`[community discussion](${reddit.top_post_url})`);
+  }
+
+  return links.length > 0 ? ` (${links.join(", ")})` : "";
+};
+
 const formatRedditParagraph = (payload: RedditSentimentResponse): string => {
   const {
     sentiment_score: score,
@@ -546,6 +599,97 @@ const formatYouTubeParagraph = (payload: YouTubeReviewResponse): string => {
   return paragraph;
 };
 
+const computeFusionSentimentScore = (
+  reddit?: RedditSentimentResponse,
+  youtube?: YouTubeReviewResponse,
+): number | null => {
+  const redditScore =
+    reddit && hasUsableRedditSignal(reddit) ? clampSentimentScore(reddit.sentiment_score) : null;
+  const youtubeScore =
+    youtube && hasUsableYouTubeSignal(youtube)
+      ? clampSentimentScore(youtube.reviewer_sentiment_score ?? 6)
+      : null;
+
+  if (youtubeScore !== null && redditScore !== null) {
+    return clampSentimentScore(youtubeScore * 0.75 + redditScore * 0.25);
+  }
+
+  return youtubeScore ?? redditScore;
+};
+
+const describeFusionTone = (score: number): string => {
+  if (score <= 4) {
+    return "Taken together, the combined signal leans risky.";
+  }
+  if (score <= 6) {
+    return "Taken together, the combined signal is mixed.";
+  }
+  return "Taken together, the combined signal still leans positive overall.";
+};
+
+const formatSentimentFusionParagraph = (
+  reddit?: RedditSentimentResponse,
+  youtube?: YouTubeReviewResponse,
+): string => {
+  const hasReddit = Boolean(reddit && hasUsableRedditSignal(reddit));
+  const hasYouTube = Boolean(youtube && hasUsableYouTubeSignal(youtube));
+
+  if (hasReddit && !hasYouTube && reddit) {
+    return formatRedditParagraph(reddit);
+  }
+  if (hasYouTube && !hasReddit && youtube) {
+    return formatYouTubeParagraph(youtube);
+  }
+  if (!hasReddit && !hasYouTube) {
+    return "";
+  }
+
+  const reviewConsensus = normalizeSentence(youtube?.reviewer_consensus);
+  const youtubeFlaw = youtube?.specific_flaw?.trim() ?? "";
+  const redditComplaintList = formatComplaintList(reddit?.top_complaints ?? []);
+  const fusionScore = computeFusionSentimentScore(reddit, youtube);
+  const warningClauses: string[] = [];
+
+  if (isMeaningfulYouTubeFlaw(youtubeFlaw)) {
+    warningClauses.push(`reviewers flag ${lowerCaseFirst(stripTrailingPunctuation(youtubeFlaw))}`);
+  }
+  if (redditComplaintList) {
+    warningClauses.push(`Reddit owners also keep mentioning ${redditComplaintList}`);
+  }
+
+  const sentences: string[] = [];
+
+  if (warningClauses.length > 0) {
+    sentences.push(
+      `Warning-first take: ${warningClauses
+        .map((clause, index) => (index === 0 ? clause : lowerCaseFirst(clause)))
+        .join(", and ")}.`,
+    );
+  }
+
+  if (reviewConsensus) {
+    sentences.push(reviewConsensus);
+  } else if (reddit?.community_verdict?.trim()) {
+    sentences.push(normalizeSentence(reddit.community_verdict));
+  }
+
+  if (!redditComplaintList && hasReddit && hasYouTube) {
+    sentences.push("Reddit threads broadly echo that verdict.");
+  }
+
+  if (fusionScore !== null && hasReddit && hasYouTube) {
+    sentences.push(describeFusionTone(fusionScore));
+  }
+
+  let paragraph = sentences.join(" ").replace(/\s+/g, " ").trim();
+  if (!paragraph) {
+    return "";
+  }
+
+  paragraph += buildSourceLinks(reddit, youtube);
+  return paragraph;
+};
+
 const appendProductSignalSections = (
   recommendationText: string,
   entries: ProductSignalEntry[],
@@ -555,11 +699,8 @@ const appendProductSignalSections = (
 
   for (const entry of entries) {
     const blocks: string[] = [];
-    if (entry.redditParagraph) {
-      blocks.push(`> **What the community says:** ${entry.redditParagraph}`);
-    }
-    if (entry.youtubeParagraph) {
-      blocks.push(`> **What reviewers say:** ${entry.youtubeParagraph}`);
+    if (entry.fusionParagraph) {
+      blocks.push(`> **What owners and reviewers say:** ${entry.fusionParagraph}`);
     }
     if (entry.debugParagraphs && entry.debugParagraphs.length > 0) {
       blocks.push(...entry.debugParagraphs.map((paragraph) => `> **Debug:** ${paragraph}`));
@@ -970,23 +1111,15 @@ export default function Home() {
 
             return {
               product,
-              redditParagraph:
-                redditResult.status === "fulfilled" &&
-                hasUsableRedditSignal(redditResult.value)
-                  ? formatRedditParagraph(redditResult.value)
-                  : undefined,
-              youtubeParagraph:
-                youtubeResult.status === "fulfilled" &&
-                hasUsableYouTubeSignal(youtubeResult.value)
-                  ? formatYouTubeParagraph(youtubeResult.value)
-                  : undefined,
+              fusionParagraph: formatSentimentFusionParagraph(
+                redditResult.status === "fulfilled" ? redditResult.value : undefined,
+                youtubeResult.status === "fulfilled" ? youtubeResult.value : undefined,
+              ),
               debugParagraphs,
             };
           })
           .filter(
-            (entry) =>
-              Boolean(entry.redditParagraph?.trim()) ||
-              Boolean(entry.youtubeParagraph?.trim()),
+            (entry) => Boolean(entry.fusionParagraph?.trim()),
           );
 
         if (signalSections.length > 0) {

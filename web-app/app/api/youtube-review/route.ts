@@ -21,11 +21,13 @@ type SummarizedYouTubeReviewResponse = {
   channel_name?: string | null;
   reviewer_consensus?: string | null;
   specific_flaw?: string | null;
+  reviewer_sentiment_score?: number | null;
 };
 
 type ReviewSummaryFields = {
   reviewer_consensus: string | null;
   specific_flaw: string | null;
+  reviewer_sentiment_score: number | null;
 };
 
 const SCRAPER_API_BASE_URL =
@@ -109,10 +111,14 @@ const parseJsonObject = (text: string): unknown | null => {
   }
 };
 
+const clampSentimentScore = (value: number): number =>
+  Math.max(1, Math.min(10, Math.round(value)));
+
 const normalizeSummaryResponse = (
   backend: BackendYouTubeTranscriptResponse,
   reviewer_consensus: string | null,
   specific_flaw: string | null,
+  reviewer_sentiment_score: number | null,
 ): SummarizedYouTubeReviewResponse => ({
   has_signal:
     backend.has_signal &&
@@ -124,6 +130,11 @@ const normalizeSummaryResponse = (
   channel_name: backend.channel_name ?? null,
   reviewer_consensus: reviewer_consensus?.trim() || null,
   specific_flaw: specific_flaw?.trim() || null,
+  reviewer_sentiment_score:
+    typeof reviewer_sentiment_score === "number" &&
+    Number.isFinite(reviewer_sentiment_score)
+      ? clampSentimentScore(reviewer_sentiment_score)
+      : null,
 });
 
 const extractSummaryFields = (value: unknown): ReviewSummaryFields => {
@@ -141,11 +152,62 @@ const extractSummaryFields = (value: unknown): ReviewSummaryFields => {
     typeof (value as { specific_flaw: unknown }).specific_flaw === "string"
       ? (value as { specific_flaw: string }).specific_flaw.trim()
       : null;
+  const reviewer_sentiment_score =
+    value &&
+    typeof value === "object" &&
+    "reviewer_sentiment_score" in value &&
+    typeof (value as { reviewer_sentiment_score: unknown }).reviewer_sentiment_score ===
+      "number" &&
+    Number.isFinite(
+      (value as { reviewer_sentiment_score: number }).reviewer_sentiment_score,
+    )
+      ? clampSentimentScore(
+          (value as { reviewer_sentiment_score: number }).reviewer_sentiment_score,
+        )
+      : null;
 
   return {
     reviewer_consensus: reviewer_consensus || null,
     specific_flaw: specific_flaw || null,
+    reviewer_sentiment_score,
   };
+};
+
+const scoreSentence = (sentence: string | null): number => {
+  if (!sentence) {
+    return 0;
+  }
+
+  const lower = sentence.toLowerCase();
+  let score = 0;
+
+  for (const pattern of [
+    /\b(excellent|fantastic|outstanding|best|amazing)\b/g,
+    /\b(great|strong|impressive|recommend|worth it|solid)\b/g,
+    /\b(good|decent|capable|fine)\b/g,
+  ]) {
+    const matches = lower.match(pattern);
+    if (!matches) continue;
+    score +=
+      pattern.source.includes("excellent") ? matches.length * 2.4
+      : pattern.source.includes("great") ? matches.length * 1.6
+      : matches.length * 1.0;
+  }
+
+  for (const pattern of [
+    /\b(avoid|dealbreaker|broken|fails|terrible|awful)\b/g,
+    /\b(issue|problem|flaw|weakness|downside|concern|complaint|drain|overheat|hot|noisy|loud|throttle|poor)\b/g,
+    /\b(okay|average|mid|mixed)\b/g,
+  ]) {
+    const matches = lower.match(pattern);
+    if (!matches) continue;
+    score -=
+      pattern.source.includes("avoid") ? matches.length * 2.7
+      : pattern.source.includes("issue") ? matches.length * 1.8
+      : matches.length * 0.6;
+  }
+
+  return score;
 };
 
 const buildDeterministicFallback = (
@@ -183,13 +245,21 @@ const buildDeterministicFallback = (
     return normalized;
   };
 
+  const normalizedVerdict =
+    normalizeSentence(verdictSentence) ??
+    `Review coverage for ${modelLabel} is available, but the verdict could not be summarized cleanly.`;
+  const normalizedFlaw =
+    normalizeSentence(flawSentence) ??
+    "No single recurring reviewer complaint stood out from the transcript excerpt.";
+
+  const reviewer_sentiment_score = clampSentimentScore(
+    6 + scoreSentence(normalizedVerdict) + scoreSentence(normalizedFlaw) * 0.9,
+  );
+
   return {
-    reviewer_consensus:
-      normalizeSentence(verdictSentence) ??
-      `Review coverage for ${modelLabel} is available, but the verdict could not be summarized cleanly.`,
-    specific_flaw:
-      normalizeSentence(flawSentence) ??
-      "No single recurring reviewer complaint stood out from the transcript excerpt.",
+    reviewer_consensus: normalizedVerdict,
+    specific_flaw: normalizedFlaw,
+    reviewer_sentiment_score,
   };
 };
 
@@ -205,10 +275,15 @@ const generateSummaryFromGemini = async (
     temperature: retry ? 0 : 0.2,
     system: [
       "You are a blunt, expert tech analyst.",
+      "Your job is to act as a filter for a buying consultant.",
+      "If praise and warnings conflict, prioritize the warning over the praise.",
+      "A consultant's job is to prevent a bad purchase, not just repeat compliments.",
       "Return STRICT JSON only.",
-      'Use this exact shape: {"reviewer_consensus":"string","specific_flaw":"string"}.',
+      'Use this exact shape: {"reviewer_consensus":"string","specific_flaw":"string","reviewer_sentiment_score":number}.',
       "reviewer_consensus must be exactly one sentence and summarize the reviewer's verdict.",
       "specific_flaw must be one short sentence naming the clearest criticism.",
+      "reviewer_sentiment_score must be an integer from 1 to 10.",
+      "Use lower scores when the transcript contains reliability, thermal, battery, hinge, driver, or other purchase-risk warnings even if the review is otherwise positive.",
       "Do not mention transcripts, data sources, or that you are summarizing.",
       "Do not use markdown.",
       retry ? "Do not include any text before or after the JSON object." : "",
@@ -269,7 +344,7 @@ export async function GET(request: Request) {
 
     if (!backendPayload.has_signal || !backendPayload.transcript_text?.trim()) {
       return Response.json(
-        normalizeSummaryResponse(backendPayload, null, null),
+        normalizeSummaryResponse(backendPayload, null, null, null),
       );
     }
 
@@ -283,14 +358,15 @@ export async function GET(request: Request) {
     const transcriptExcerpt = backendPayload.transcript_text.trim().slice(0, 14000);
     const modelLabel = backendPayload.matched_model ?? modelName;
 
-    let { reviewer_consensus, specific_flaw } = await generateSummaryFromGemini(
+    let { reviewer_consensus, specific_flaw, reviewer_sentiment_score } =
+      await generateSummaryFromGemini(
       modelLabel,
       backendPayload.video_title ?? "",
       backendPayload.channel_name ?? "",
       transcriptExcerpt,
-    );
+      );
 
-    if (!reviewer_consensus || !specific_flaw) {
+    if (!reviewer_consensus || !specific_flaw || reviewer_sentiment_score === null) {
       const retrySummary = await generateSummaryFromGemini(
         modelLabel,
         backendPayload.video_title ?? "",
@@ -300,16 +376,24 @@ export async function GET(request: Request) {
       );
       reviewer_consensus = retrySummary.reviewer_consensus;
       specific_flaw = retrySummary.specific_flaw;
+      reviewer_sentiment_score = retrySummary.reviewer_sentiment_score;
     }
 
-    if (!reviewer_consensus || !specific_flaw) {
+    if (!reviewer_consensus || !specific_flaw || reviewer_sentiment_score === null) {
       const fallback = buildDeterministicFallback(transcriptExcerpt, modelLabel);
       reviewer_consensus = reviewer_consensus ?? fallback.reviewer_consensus;
       specific_flaw = specific_flaw ?? fallback.specific_flaw;
+      reviewer_sentiment_score =
+        reviewer_sentiment_score ?? fallback.reviewer_sentiment_score;
     }
 
     return Response.json(
-      normalizeSummaryResponse(backendPayload, reviewer_consensus, specific_flaw),
+      normalizeSummaryResponse(
+        backendPayload,
+        reviewer_consensus,
+        specific_flaw,
+        reviewer_sentiment_score,
+      ),
     );
   } catch (error) {
     const message =
