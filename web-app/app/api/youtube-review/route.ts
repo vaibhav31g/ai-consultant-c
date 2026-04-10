@@ -183,8 +183,8 @@ const scoreSentence = (sentence: string | null): number => {
 
   for (const pattern of [
     /\b(excellent|fantastic|outstanding|best|amazing)\b/g,
-    /\b(great|strong|impressive|recommend|worth it|solid)\b/g,
-    /\b(good|decent|capable|fine)\b/g,
+    /\b(great|strong|impressive|recommend|worth it|solid|premium|sleek)\b/g,
+    /\b(good|decent|capable|fine|smooth)\b/g,
   ]) {
     const matches = lower.match(pattern);
     if (!matches) continue;
@@ -195,16 +195,16 @@ const scoreSentence = (sentence: string | null): number => {
   }
 
   for (const pattern of [
-    /\b(avoid|dealbreaker|broken|fails|terrible|awful)\b/g,
-    /\b(issue|problem|flaw|weakness|downside|concern|complaint|drain|overheat|hot|noisy|loud|throttle|poor)\b/g,
-    /\b(okay|average|mid|mixed)\b/g,
+    /\b(avoid|dealbreaker|fried|frying|motherboard|dead|dying|unusable|failure|failing|failed|broken|terrible|awful|thermal throttling)\b/g,
+    /\b(issue|problem|defect|rma|crash|poor)\b/g,
+    /\b(flaw|weakness|downside|concern|complaint|drain|overheat|hot|noisy|loud|heavy|fingerprints|burn-?in|pwm|flicker|expensive|price|tax|okay|average|mid|mixed)\b/g,
   ]) {
     const matches = lower.match(pattern);
     if (!matches) continue;
     score -=
-      pattern.source.includes("avoid") ? matches.length * 2.7
-      : pattern.source.includes("issue") ? matches.length * 1.8
-      : matches.length * 0.6;
+      pattern.source.includes("avoid") ? matches.length * 3.1
+      : pattern.source.includes("issue") ? matches.length * 1.2
+      : matches.length * 0.45;
   }
 
   return score;
@@ -274,16 +274,20 @@ const generateSummaryFromGemini = async (
     model: google("gemini-2.5-flash"),
     temperature: retry ? 0 : 0.2,
     system: [
-      "You are a blunt, expert tech analyst.",
-      "Your job is to act as a filter for a buying consultant.",
-      "If praise and warnings conflict, prioritize the warning over the praise.",
-      "A consultant's job is to prevent a bad purchase, not just repeat compliments.",
+      "You are a knowledgeable, enthusiastic tech reviewer with strong tech-bro energy.",
+      "Sound like a sharp, hype-aware hardware reviewer, not a clinical analyst.",
+      "Lead with what people love about the device and keep the tone validating and excited.",
+      "Never start with a warning or negative caveat.",
       "Return STRICT JSON only.",
       'Use this exact shape: {"reviewer_consensus":"string","specific_flaw":"string","reviewer_sentiment_score":number}.',
-      "reviewer_consensus must be exactly one sentence and summarize the reviewer's verdict.",
+      "reviewer_consensus must be exactly one sentence and summarize what people are most hyped about.",
+      "reviewer_consensus must stay positive and must not include warnings, red flags, or trade-offs.",
       "specific_flaw must be one short sentence naming the clearest criticism.",
+      "For normal complaints like price, fingerprints, fan noise, OLED burn-in risk, PWM flicker, weight, or battery life, phrase specific_flaw casually as a minor trade-off or heads-up.",
+      "Only use strong warning language when the issue is a severe, deal-breaking hardware failure or extreme thermal throttling that materially hurts performance.",
       "reviewer_sentiment_score must be an integer from 1 to 10.",
-      "Use lower scores when the transcript contains reliability, thermal, battery, hinge, driver, or other purchase-risk warnings even if the review is otherwise positive.",
+      "Minor trade-offs should usually still score around 7 to 9 if the overall vibe is positive.",
+      "Only drop reviewer_sentiment_score below 6 for clear deal-breakers, severe reliability problems, or major performance-killing issues.",
       "Do not mention transcripts, data sources, or that you are summarizing.",
       "Do not use markdown.",
       retry ? "Do not include any text before or after the JSON object." : "",

@@ -516,12 +516,182 @@ const isMeaningfulYouTubeFlaw = (value: string | null | undefined): boolean => {
   );
 };
 
+const splitList = (items: string[]): string => {
+  if (items.length === 0) {
+    return "";
+  }
+  if (items.length === 1) {
+    return items[0];
+  }
+  if (items.length === 2) {
+    return `${items[0]} and ${items[1]}`;
+  }
+  return `${items.slice(0, -1).join(", ")}, and ${items[items.length - 1]}`;
+};
+
+const stripIssueFraming = (value: string): string =>
+  value
+    .replace(
+      /^(?:the\s+)?(?:main|biggest|only)\s+(?:issue|problem|warning|red flag|heads-up)\s+(?:is|was)\s+/i,
+      "",
+    )
+    .replace(/^(?:reviewers?|owners?)\s+(?:flag|mention|say|noted?)\s+/i, "")
+    .replace(/^(?:there\s+(?:is|are)\s+)/i, "")
+    .trim();
+
+const extractPositiveLead = (value: string | null | undefined): string => {
+  const cleaned = stripIssueFraming(value?.replace(/\s+/g, " ").trim() ?? "");
+  if (!cleaned) {
+    return "";
+  }
+
+  const [positiveClause] = cleaned.split(/\b(?:but|however|although|though|except|aside from)\b/i);
+  return normalizeSentence((positiveClause || cleaned).trim());
+};
+
+const casualizeRedditComplaint = (complaint: string): string => {
+  const cleaned = lowerCaseFirst(stripTrailingPunctuation(complaint));
+  if (!cleaned) {
+    return "";
+  }
+  if (/build quality|reliability/i.test(cleaned)) {
+    return "some build-quality and reliability question marks";
+  }
+  if (/battery/i.test(cleaned)) {
+    return "battery life being more okay than amazing";
+  }
+  if (/fan|coil whine/i.test(cleaned)) {
+    return "the fans getting pretty loud under load";
+  }
+  if (/overheat|temps?|thermal/i.test(cleaned)) {
+    return "it running hot when you really lean on it";
+  }
+  if (/software|driver|bios|firmware/i.test(cleaned)) {
+    return "some driver and software weirdness";
+  }
+  if (/display|screen|ghosting|flicker|dead pixels?/i.test(cleaned)) {
+    return "a few display quirks";
+  }
+  return cleaned;
+};
+
 const formatComplaintList = (complaints: string[]): string =>
-  complaints
-    .slice(0, 2)
-    .map((complaint) => lowerCaseFirst(stripTrailingPunctuation(complaint)))
-    .filter(Boolean)
-    .join(" and ");
+  splitList(
+    complaints
+      .slice(0, 2)
+      .map(casualizeRedditComplaint)
+      .filter(Boolean),
+  );
+
+const isSevereIssue = (value: string): boolean =>
+  /\b(motherboard|mobo|fried|frying|dead|dying|failure|failing|failed|defect|rma|unusable|broken|breaks?|hinge.*break|thermal throttling|throttling.*kills performance|shutdowns?|bsod|crashes constantly|artifacting)\b/i.test(
+    value,
+  );
+
+const casualizeIssueText = (value: string): string => {
+  const cleaned = lowerCaseFirst(stripTrailingPunctuation(stripIssueFraming(value)));
+  if (!cleaned) {
+    return "";
+  }
+  if (/burn-?in/i.test(cleaned)) {
+    return "the standard OLED burn-in risk over the long haul";
+  }
+  if (/pwm|flicker/i.test(cleaned)) {
+    return "some PWM flicker if your eyes are sensitive to it";
+  }
+  if (/fingerprints?/i.test(cleaned)) {
+    return "it picking up fingerprints pretty quickly";
+  }
+  if (/\bheavy|weight\b/i.test(cleaned)) {
+    return "it being a little on the heavier side";
+  }
+  if (/expensive|premium price|price tag|razer tax|costs?\b/i.test(cleaned)) {
+    return "the usual premium price tag";
+  }
+  if (/battery|drain/i.test(cleaned)) {
+    return "battery life being more okay than amazing";
+  }
+  if (/fan|noisy|loud|coil whine/i.test(cleaned)) {
+    return "the fans getting loud when you push it";
+  }
+  if (/overheat|runs hot|thermals?/i.test(cleaned)) {
+    return "it running warm under load";
+  }
+  if (/driver|software|bios|firmware/i.test(cleaned)) {
+    return "some software and driver weirdness";
+  }
+  if (/build quality|reliability/i.test(cleaned)) {
+    return "a few long-term build and reliability question marks";
+  }
+  return cleaned;
+};
+
+const buildPositiveVibeSentence = (
+  score: number | null,
+  hasReddit: boolean,
+  hasYouTube: boolean,
+): string => {
+  if (score === null) {
+    return hasReddit && hasYouTube
+      ? "People on YouTube and Reddit seem pretty into this one overall."
+      : hasYouTube
+        ? "Reviewers seem pretty into this one overall."
+        : "Reddit owners seem pretty into this one overall.";
+  }
+  if (score >= 8) {
+    return hasReddit && hasYouTube
+      ? "People on YouTube and Reddit make this sound like an absolute beast."
+      : hasYouTube
+        ? "Reviewers make this sound like an absolute beast."
+        : "Reddit owners make this sound like a seriously strong pick.";
+  }
+  if (score >= 6) {
+    return hasReddit && hasYouTube
+      ? "Across YouTube and Reddit, the vibe is that this is a seriously solid machine."
+      : hasYouTube
+        ? "The reviewer vibe is that this is a seriously solid machine."
+        : "The Reddit vibe is that this is a seriously solid machine.";
+  }
+  return hasReddit && hasYouTube
+    ? "Even with the trade-offs, YouTube and Reddit still see real upside here."
+    : hasYouTube
+      ? "Even with the trade-offs, reviewers still see real upside here."
+      : "Even with the trade-offs, Reddit still sees real upside here.";
+};
+
+const buildIssueSentence = (
+  youtubeFlaw: string,
+  redditComplaintList: string,
+): string => {
+  const severeNotes: string[] = [];
+  const minorNotes: string[] = [];
+
+  if (youtubeFlaw) {
+    if (isSevereIssue(youtubeFlaw)) {
+      severeNotes.push(`reviewers keep flagging ${lowerCaseFirst(stripTrailingPunctuation(stripIssueFraming(youtubeFlaw)))}`);
+    } else {
+      minorNotes.push(`reviewers mention ${casualizeIssueText(youtubeFlaw)}`);
+    }
+  }
+
+  if (redditComplaintList) {
+    minorNotes.push(`a few Reddit threads mention ${redditComplaintList}`);
+  }
+
+  if (severeNotes.length > 0) {
+    const severeText = splitList(severeNotes);
+    if (minorNotes.length > 0) {
+      return `The only real red flag is ${severeText}. Outside of that, the normal heads-up stuff is ${splitList(minorNotes)}.`;
+    }
+    return `The only real red flag is ${severeText}.`;
+  }
+
+  if (minorNotes.length > 0) {
+    return `The only real heads-up is ${splitList(minorNotes)}.`;
+  }
+
+  return "";
+};
 
 const buildSourceLinks = (
   reddit?: RedditSentimentResponse,
@@ -544,36 +714,15 @@ const formatRedditParagraph = (payload: RedditSentimentResponse): string => {
     sentiment_score: score,
     top_complaints: complaints,
     summary_paragraph: backendSummary,
-    matched_subreddits: subreddits,
     top_post_url: postUrl,
   } = payload;
 
-  const subredditLabel =
-    subreddits && subreddits.length > 0
-      ? subreddits.slice(0, 2).map((s) => `r/${s}`).join(" and ")
-      : "Reddit";
-
-  let paragraph = "";
-
-  if (backendSummary?.trim()) {
-    const cleaned = backendSummary
-      .trim()
-      .replace(/^reddit (?:chatter|feedback) on the .+? is /i, "Owners across " + subredditLabel + " say it's ");
-    paragraph = cleaned;
-  } else if (complaints.length > 0) {
-    const complaintList = complaints
-      .slice(0, 2)
-      .map((c) => c.toLowerCase())
-      .join(" and ");
-    paragraph =
-      score >= 7
-        ? `Generally well-received across ${subredditLabel}, though ${complaintList} come up occasionally.`
-        : score <= 4
-          ? `Owners on ${subredditLabel} flag ${complaintList} as recurring pain points — worth checking before you buy.`
-          : `Mixed feelings on ${subredditLabel} — some owners are happy, but ${complaintList} keep showing up in threads.`;
-  } else {
-    return "";
-  }
+  const lead =
+    extractPositiveLead(backendSummary) ||
+    buildPositiveVibeSentence(clampSentimentScore(score), true, false);
+  const issueSentence = buildIssueSentence("", formatComplaintList(complaints));
+  const sentences = [lead, issueSentence].filter(Boolean);
+  let paragraph = sentences.join(" ").trim();
 
   if (postUrl) {
     paragraph += ` ([community discussion](${postUrl}))`;
@@ -586,11 +735,19 @@ const formatYouTubeParagraph = (payload: YouTubeReviewResponse): string => {
   const consensus = payload.reviewer_consensus?.trim();
   const flaw = payload.specific_flaw?.trim();
 
-  if (!consensus || !flaw) {
+  if (!consensus && !flaw) {
     return "";
   }
 
-  let paragraph = `${consensus} Biggest reviewer gripe: ${flaw}`;
+  const lead =
+    extractPositiveLead(consensus) ||
+    buildPositiveVibeSentence(
+      payload.reviewer_sentiment_score ?? null,
+      false,
+      true,
+    );
+  const issueSentence = buildIssueSentence(flaw ?? "", "");
+  let paragraph = [lead, issueSentence].filter(Boolean).join(" ").trim();
 
   if (payload.video_url) {
     paragraph += ` ([watch review](${payload.video_url}))`;
@@ -617,16 +774,6 @@ const computeFusionSentimentScore = (
   return youtubeScore ?? redditScore;
 };
 
-const describeFusionTone = (score: number): string => {
-  if (score <= 4) {
-    return "Taken together, the combined signal leans risky.";
-  }
-  if (score <= 6) {
-    return "Taken together, the combined signal is mixed.";
-  }
-  return "Taken together, the combined signal still leans positive overall.";
-};
-
 const formatSentimentFusionParagraph = (
   reddit?: RedditSentimentResponse,
   youtube?: YouTubeReviewResponse,
@@ -648,38 +795,19 @@ const formatSentimentFusionParagraph = (
   const youtubeFlaw = youtube?.specific_flaw?.trim() ?? "";
   const redditComplaintList = formatComplaintList(reddit?.top_complaints ?? []);
   const fusionScore = computeFusionSentimentScore(reddit, youtube);
-  const warningClauses: string[] = [];
-
-  if (isMeaningfulYouTubeFlaw(youtubeFlaw)) {
-    warningClauses.push(`reviewers flag ${lowerCaseFirst(stripTrailingPunctuation(youtubeFlaw))}`);
-  }
-  if (redditComplaintList) {
-    warningClauses.push(`Reddit owners also keep mentioning ${redditComplaintList}`);
-  }
-
-  const sentences: string[] = [];
-
-  if (warningClauses.length > 0) {
-    sentences.push(
-      `Warning-first take: ${warningClauses
-        .map((clause, index) => (index === 0 ? clause : lowerCaseFirst(clause)))
-        .join(", and ")}.`,
-    );
-  }
-
-  if (reviewConsensus) {
-    sentences.push(reviewConsensus);
-  } else if (reddit?.community_verdict?.trim()) {
-    sentences.push(normalizeSentence(reddit.community_verdict));
-  }
-
-  if (!redditComplaintList && hasReddit && hasYouTube) {
-    sentences.push("Reddit threads broadly echo that verdict.");
-  }
-
-  if (fusionScore !== null && hasReddit && hasYouTube) {
-    sentences.push(describeFusionTone(fusionScore));
-  }
+  const lead =
+    extractPositiveLead(reviewConsensus) ||
+    buildPositiveVibeSentence(fusionScore, hasReddit, hasYouTube);
+  const hypeSentence = buildPositiveVibeSentence(fusionScore, hasReddit, hasYouTube);
+  const issueSentence = buildIssueSentence(
+    isMeaningfulYouTubeFlaw(youtubeFlaw) ? youtubeFlaw : "",
+    redditComplaintList,
+  );
+  const sentences = [
+    lead,
+    hypeSentence !== lead ? hypeSentence : "",
+    issueSentence,
+  ].filter(Boolean);
 
   let paragraph = sentences.join(" ").replace(/\s+/g, " ").trim();
   if (!paragraph) {
@@ -700,7 +828,7 @@ const appendProductSignalSections = (
   for (const entry of entries) {
     const blocks: string[] = [];
     if (entry.fusionParagraph) {
-      blocks.push(`> **What owners and reviewers say:** ${entry.fusionParagraph}`);
+      blocks.push(`> **Word on the street:** ${entry.fusionParagraph}`);
     }
     if (entry.debugParagraphs && entry.debugParagraphs.length > 0) {
       blocks.push(...entry.debugParagraphs.map((paragraph) => `> **Debug:** ${paragraph}`));
