@@ -1,6 +1,12 @@
 "use client";
 
-import { FormEvent, useEffect, useRef, useState } from "react";
+import {
+  FormEvent,
+  KeyboardEvent,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import ReactMarkdown from "react-markdown";
 
 type AmazonScrapeResult = {
@@ -1404,6 +1410,29 @@ export default function Home() {
     }
   };
 
+  const handleQueryKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key !== "Enter") {
+      return;
+    }
+    if (event.shiftKey) {
+      return;
+    }
+    if (event.nativeEvent.isComposing) {
+      return;
+    }
+    if (isBusy) {
+      return;
+    }
+    if (!query.endsWith("\n")) {
+      return;
+    }
+    event.preventDefault();
+    if (query.trim().length === 0) {
+      return;
+    }
+    event.currentTarget.form?.requestSubmit();
+  };
+
   return (
     <div className="min-h-screen px-4 py-6 sm:px-6 lg:px-8">
       <main className="mx-auto flex h-[calc(100vh-3rem)] w-full max-w-5xl flex-col overflow-hidden rounded-3xl border border-white/10 bg-slate-950/75 shadow-[0_24px_120px_rgba(2,6,23,0.7)] backdrop-blur">
@@ -1552,6 +1581,7 @@ export default function Home() {
                 name="query"
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
+                onKeyDown={handleQueryKeyDown}
                 placeholder="Ask for the best laptop, headphones, SSD, monitor..."
                 rows={3}
                 disabled={isBusy}
@@ -1566,7 +1596,8 @@ export default function Home() {
               </button>
             </div>
             <p className="text-xs text-slate-500">
-              This app fetches scraped Amazon JSON from your Python scraper API. No scraping runs in Next.js.
+              Press Enter twice to send (or use Send). Shift+Enter adds a line without sending. This app fetches
+              scraped Amazon JSON from your Python scraper API. No scraping runs in Next.js.
             </p>
           </form>
         </footer>
