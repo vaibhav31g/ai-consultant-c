@@ -53,6 +53,7 @@ A user turn is handled by **one agentic tool-calling loop**, not a fixed pipelin
 - `tools.ts` — tool definitions, per-request session state, scraper calls, the 75/25 review blend.
 - `guardrails.ts` — step cap, token budget, per-tool timeouts, dedupe cache, input guards.
 - `prompt.ts` — agent system prompt and context blocks.
+- `requirements.ts` — open-ended constraint model, extraction, hard/soft routing, one-probe state.
 - `types.ts` — wire types and `isX` guards.
 
 Tool surface:
@@ -77,7 +78,31 @@ Progress reaches the browser as **transient `data-agent` stream parts** written 
 
 The **75% YouTube / 25% Reddit** blend exists in two places that must move together: `tools.ts:computeBlendedSentimentScore` (what the model sees) and `page.tsx:computeFusionSentimentScore` (the displayed paragraph).
 
-> Historical note: this replaced a hardcoded 5-step pipeline (`/api/assistant-turn` → `/api/keywords` → `/scrape` → `/api/chat`|`/api/analyze` → review signals) and a fixed `SystemState` slot object. Those routes are deleted; slot memory now lives in replayed conversation history driven by the prompt.
+> Historical note: this replaced a hardcoded 5-step pipeline (`/api/assistant-turn` → `/api/keywords` → `/scrape` → `/api/chat`|`/api/analyze` → review signals) and a fixed `SystemState` slot object. Those routes are deleted, and `SystemState` is fully gone — see the requirements layer below for what took its place. The agent request body is now just `{ messages, knownProducts? }`.
+
+## Requirements layer (`api/agent/requirements.ts`)
+
+**There is no fixed slot list.** The old `SystemState` (budget / screen / ram / gpu / cpu / size / storage / os / brand / productType / useCase / extras) silently dropped anything that did not fit a key — "quiet under load", "runs Solidworks", "lasts a full lecture day", "doesn't look like a gaming laptop". Constraints are now model-named:
+
+```ts
+type UserConstraint = { label: string; value: string; importance: "hard" | "soft"; confidence?: number };
+type UserRequirements = { constraints: UserConstraint[]; summary: string };
+```
+
+`deriveUserRequirements(messages)` is **one batched `generateObject` call started at request entry and never awaited before `streamText`** — it runs beside the agent's first model step, not in front of it. `createRequirementsHandle` exposes `peek()` (non-blocking, for prompt assembly) and `get()` (awaited in the tool layer, which cannot run before step 0 finishes anyway). Every failure returns `fallbackRequirements` — no constraints, raw recent user text as the summary — so a dead model degrades routing, never the turn.
+
+Constraints below `MIN_ROUTING_CONFIDENCE` (0.5) are treated as guesses and route nowhere.
+
+Routing is the whole point of the split:
+
+- **Hard → the search.** `applyHardConstraintsToKeywords` folds them into the scraper query, but **only for what `_build_query_profile` actually parses**: the budget window (`_extract_budget_window` → 110% hard cap), OLED, RTX, and laptop product-type detection. The model's keywords always win; this only fills gaps, so a stated budget cannot be lost between the conversation and the cap that enforces it. Injecting anything else would just be noise in an Amazon query.
+- **Soft → the reranker.** `buildRerankIntent` builds a prioritized brief for `rerankProducts`, which used to get the last 4 raw user turns. `intent` stays free-form text — the reranker's job is interpreting language, not reading a schema, so its signature is unchanged. Soft preferences reach *nothing else* in the pipeline; ordering is the only place they can be honoured.
+
+### The one-probe guarantee
+
+The pre-agent pipeline used a `preferenceProbePending` flag to guarantee exactly one clarifying question before searching. Phase 1 left that to the prompt, which is a request, not a guarantee. It is now deterministic again:
+
+`assessProbeState(messages, knownProducts)` recomputes it from history on every request (the route is stateless) — counting assistant questions asked before any Amazon link appeared, and whether products have already been delivered. When the probe is spent and there is real signal to search on, `route.ts` **pins `toolChoice` to `search_products` on step 0**. The model cannot answer with a second question because it is not allowed to produce text on that step. `prompt.ts:buildProbeDirectiveBlock` tells it where it stands so the forced call is not a surprise; `session.hasSearched()` is the tool-layer half of the bookkeeping.
 
 ## AI interpretation layer
 
@@ -92,7 +117,7 @@ The scraper's regexes stay as the **fast path** and are never deleted. Each scra
 
 ### `api/rerank/service.ts` — `rerankProducts({ intent, candidates })`
 
-One batched `generateObject` call (≤30 candidates) returning `{ asin, score, reason, tradeoff, rank }`. `intent` is the user's own recent words, not a slot summary. The model can only **reorder, never inject** — ASINs absent from the input are discarded, so a bad response cannot resurface a deterministically filtered product.
+One batched `generateObject` call (≤30 candidates) returning `{ asin, score, reason, tradeoff, rank }`. `intent` is the prioritized requirements brief from `agent/requirements.ts:buildRerankIntent` (summary + must-haves + preferences + the user's own recent words) — still free-form text, never a slot object. The model can only **reorder, never inject** — ASINs absent from the input are discarded, so a bad response cannot resurface a deterministically filtered product.
 
 ### Both degrade instead of throwing
 

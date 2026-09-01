@@ -19,6 +19,11 @@ import {
   type UsageBudget,
 } from "./guardrails";
 import {
+  applyHardConstraintsToKeywords,
+  buildRerankIntent,
+  type RequirementsHandle,
+} from "./requirements";
+import {
   isRedditSentimentResponse,
   isScrapeApiResponse,
   readErrorMessage,
@@ -127,6 +132,10 @@ export type AgentSession = {
   /** Most recent search result set, in ranked order. */
   lastSearch: AmazonScrapeResult[];
   lastKeywords: string | null;
+  /** How many searches ran this request. Part of the one-probe bookkeeping. */
+  searchCount: number;
+  /** True once a search has run — the probe is definitively over. */
+  hasSearched: () => boolean;
 };
 
 export const createAgentSession = (knownProducts: AmazonScrapeResult[]): AgentSession => {
@@ -136,11 +145,15 @@ export const createAgentSession = (knownProducts: AmazonScrapeResult[]): AgentSe
     productsByAsin.set(product.asin.toUpperCase(), product);
   }
 
-  return {
+  const session: AgentSession = {
     productsByAsin,
     lastSearch: knownProducts.slice(),
     lastKeywords: null,
+    searchCount: 0,
+    hasSearched: () => session.searchCount > 0,
   };
+
+  return session;
 };
 
 /* ------------------------------------------------------------------ */
@@ -317,8 +330,14 @@ export type AgentActivityPhase =
 export type AgentEmitter = (event: AgentEvent) => void;
 
 type ToolDeps = {
-  /** Free-form user requirements, used as the reranker's judgment context. */
-  userIntent: string;
+  /**
+   * In-flight open-ended requirement extraction. Awaited inside the tools, which
+   * cannot run before the model's first step has finished — by then the parallel
+   * extraction has had that whole step to complete.
+   */
+  requirements: RequirementsHandle;
+  /** The user's own recent words: rerank grounding and every fallback path. */
+  rawUserText: string;
   session: AgentSession;
   cache: ToolResultCache;
   budget: UsageBudget;
@@ -448,9 +467,25 @@ const applyAiJudgment = async (
   return [...reordered, ...remainder];
 };
 
-export const createAgentTools = ({ userIntent, session, cache, budget, emit }: ToolDeps) => {
+export const createAgentTools = ({
+  requirements,
+  rawUserText,
+  session,
+  cache,
+  budget,
+  emit,
+}: ToolDeps) => {
   const runSearch = async (rawKeywords: string, rawLimit: number | undefined) => {
-    const keywords = rawKeywords.trim();
+    /*
+     * HARD constraints → the search itself. The scraper is the only place a
+     * budget cap is actually enforced (110% hard cap in `_extract_budget_window`
+     * / `_build_query_profile`), so a hard budget must survive the trip into the
+     * keyword string even if the model forgot to phrase it. The model's own
+     * keywords always win; this only fills gaps, and only for constraints the
+     * scraper genuinely parses.
+     */
+    const resolved = await requirements.get();
+    const keywords = applyHardConstraintsToKeywords(rawKeywords.trim(), resolved);
     const limit = clampSearchLimit(rawLimit, DEFAULT_SCRAPE_LIMIT);
     const cacheKey = cache.key("search_products", { keywords, limit });
 
@@ -486,13 +521,21 @@ export const createAgentTools = ({ userIntent, session, cache, budget, emit }: T
       label: `Found ${outcome.length} product${outcome.length === 1 ? "" : "s"}`,
     });
 
-    const ranked = await applyAiJudgment(outcome, userIntent || keywords, emit);
+    /*
+     * SOFT constraints → the reranker. "Quiet under load", "doesn't look like a
+     * gaming laptop", "good Linux support" reach nothing else in the pipeline:
+     * they are not searchable Amazon terms and the scraper has no field for
+     * them, so ordering is the only place they can be honoured.
+     */
+    const intent = buildRerankIntent(resolved, rawUserText) || keywords;
+    const ranked = await applyAiJudgment(outcome, intent, emit);
 
     for (const product of ranked) {
       session.productsByAsin.set(product.asin.toUpperCase(), product);
     }
     session.lastSearch = ranked;
     session.lastKeywords = keywords;
+    session.searchCount += 1;
 
     emit({ kind: "products", keywords, products: ranked });
 

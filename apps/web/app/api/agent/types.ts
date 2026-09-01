@@ -40,9 +40,14 @@ export type ChatMessage = {
   content: string;
 };
 
+/**
+ * Requirements are no longer carried on the wire. The old `systemState` slot
+ * object was replaced by open-ended constraints derived server-side from the
+ * conversation (`requirements.ts`), so the client sends only what it uniquely
+ * knows: the transcript and the products already on screen.
+ */
 export type AgentRequestBody = {
   messages: ChatMessage[];
-  systemState?: Record<string, unknown>;
   knownProducts?: AmazonScrapeResult[];
 };
 
@@ -124,13 +129,6 @@ export const isAgentRequestBody = (value: unknown): value is AgentRequestBody =>
     !Array.isArray(candidate.messages) ||
     candidate.messages.length === 0 ||
     !candidate.messages.every(isChatMessage)
-  ) {
-    return false;
-  }
-
-  if (
-    candidate.systemState !== undefined &&
-    (candidate.systemState === null || typeof candidate.systemState !== "object")
   ) {
     return false;
   }

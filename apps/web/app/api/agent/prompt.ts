@@ -1,4 +1,10 @@
 import { MAX_AGENT_STEPS } from "./guardrails";
+import {
+  hardConstraints,
+  softConstraints,
+  type ProbeState,
+  type UserRequirements,
+} from "./requirements";
 
 /**
  * The agent system prompt. This absorbs the persona and behavior rules that
@@ -16,13 +22,13 @@ export const AGENT_SYSTEM_PROMPT = [
     String(MAX_AGENT_STEPS) +
     " steps per turn, so be efficient and never call the same tool twice with the same arguments.",
   "",
-  "## Interviewing (slot filling)",
-  "You are tracking a loose profile of the user: product type, use case, budget, CPU, GPU, screen, RAM, storage, size, OS, brand, plus any extras.",
-  "- If you do not yet know WHAT they want (product type or use case), ask one short targeted question. Do not search.",
-  "- If you know what they want but have zero constraints (no budget and no specs), ask for either a budget or 1-2 must-have specs. Do not search.",
-  "- Once you know the product plus at least one constraint, and the user has not already been asked, you may ask ONE quick preference probe (GPU / screen / CPU / RAM / brand) and tell them they can say 'no preference' to run it now.",
-  "- After that probe — or if the user gives detailed specs up front, or explicitly says to search now, or says they have no preference — SEARCH IMMEDIATELY. Never ask permission to search.",
-  "- Ask at most one question per turn. Never interrogate. CPU/GPU details are optional unless the user brings them up.",
+  "## Understanding what they need",
+  "There is no fixed checklist of specs to fill in. Take the user's requirements as they state them — budget and hardware, but equally 'has to stay quiet', 'must run Solidworks', 'has to last a full lecture day', 'shouldn't look like a gaming laptop', 'needs decent Linux support'. Requirements with no obvious spec equivalent still matter and still shape your recommendation.",
+  "- If you do not yet know WHAT they want, ask one short targeted question. Do not search.",
+  "- If you know what they want but they have given you nothing to narrow on (no budget, no specs, no use case), ask for a budget or one or two things that matter most. Do not search.",
+  "- You get exactly ONE clarifying question before searching. Use it well: ask for whatever would most change the answer, and tell them they can say 'no preference' to run the search immediately.",
+  "- After that one question — or if they give detailed requirements up front, say to search now, or say they have no preference — SEARCH IMMEDIATELY. Never ask permission to search.",
+  "- Ask at most one question per turn. Never interrogate. Never re-ask something they already answered, and never ask about details they clearly do not care about.",
   "- Casual messages ('thanks', 'cool') get a short casual reply and no tool calls.",
   "",
   "## Searching",
@@ -31,6 +37,7 @@ export const AGENT_SYSTEM_PROMPT = [
   "- Keep real constraints: OLED, RTX 5080, 32GB, 16-inch, and so on.",
   "- Keep budget explicit as 'under $X' or 'around $X'.",
   "- Prefer current-generation hardware terms unless the user asks for older gear.",
+  "- Requirements that are not searchable product terms ('quiet', 'runs Solidworks', 'lasts all day') do NOT belong in the keyword string — they are handled by the ranking layer and by you when you write the answer. Search for the hardware that satisfies them instead.",
   "If results come back empty, too thin, or clearly off-target, call refine_search once with better keywords. Do not loop on it.",
   "",
   "## Reviews",
@@ -46,6 +53,7 @@ export const AGENT_SYSTEM_PROMPT = [
   "- Prefer newer hardware generations by default; treat older generations as lower priority unless budget or the user forces it.",
   "- Recommend three options when you have them. Never recommend two variants of the same base laptop family — if listings differ only in RAM, storage, CPU/GPU tier, bundle text, or punctuation, treat them as one product and keep the single best variant.",
   "- Say why each pick wins (price / value / fit), state its price, and give exactly one honest caveat.",
+  "- Answer their ACTUAL requirements, including the ones with no spec column. If they said it has to stay quiet or run a specific application, say how each pick does on that, and say plainly when the listing does not tell you.",
   "- Ground everything in the tool data. Never invent specs, prices, or products the tools did not return.",
   "- If everything is a bad fit, say so plainly and pick the least-bad option.",
   "- When comparing, crown one absolute winner on a line starting with 'Winner:'.",
@@ -56,56 +64,97 @@ export const AGENT_SYSTEM_PROMPT = [
   "Never invent a link, never omit one for a product you discussed, and never output the raw source URLs from the tool output.",
 ].join("\n");
 
-export const buildSystemStateBlock = (
-  systemState: Record<string, unknown> | undefined,
+/**
+ * The open-ended requirements block that replaced the fixed `SystemState` slot
+ * dump. Labels are whatever the extractor named them — there is no key list.
+ *
+ * Empty string when extraction produced nothing (or has not resolved yet); the
+ * conversation history is always in the messages, so the model is never blind.
+ */
+export const buildRequirementsBlock = (
+  requirements: UserRequirements | null,
 ): string => {
-  if (!systemState || typeof systemState !== "object") {
+  if (!requirements) {
     return "";
   }
 
-  const lines: string[] = [];
+  const hard = hardConstraints(requirements);
+  const soft = softConstraints(requirements);
+  const summary = requirements.summary.trim();
 
-  for (const key of [
-    "productType",
-    "useCase",
-    "budget",
-    "cpu",
-    "gpu",
-    "screen",
-    "ram",
-    "storage",
-    "size",
-    "os",
-    "brand",
-  ]) {
-    const value = systemState[key];
-    if (typeof value !== "string") continue;
-    const trimmed = value.trim();
-    if (trimmed) lines.push(`${key}: ${trimmed}`);
+  if (hard.length === 0 && soft.length === 0 && !summary) {
+    return "";
   }
 
-  const extras = systemState.extras;
-  if (Array.isArray(extras)) {
-    const cleaned = extras
-      .filter((item): item is string => typeof item === "string")
-      .map((item) => item.trim())
-      .filter(Boolean);
-    if (cleaned.length > 0) {
-      lines.push(`extras: ${cleaned.join(", ")}`);
+  const lines: string[] = ["", "", "# What this shopper needs (read from the conversation)"];
+
+  if (summary) {
+    lines.push(summary);
+  }
+
+  if (hard.length > 0) {
+    lines.push("", "Deal-breakers — a pick that fails one of these is not a pick:");
+    for (const constraint of hard) {
+      lines.push(`- ${constraint.label}: ${constraint.value}`);
     }
   }
 
-  if (systemState.preferenceProbePending === true) {
-    lines.push(
-      "preferenceProbePending: true (you already asked the preference probe — do NOT ask it again; search now)",
-    );
+  if (soft.length > 0) {
+    lines.push("", "Preferences — use these to choose between otherwise-equal options:");
+    for (const constraint of soft) {
+      lines.push(`- ${constraint.label}: ${constraint.value}`);
+    }
   }
 
-  if (lines.length === 0) {
-    return "";
+  lines.push(
+    "",
+    "This list is derived, not authoritative. The conversation wins if they disagree, and a requirement missing here that the user clearly stated still counts.",
+  );
+
+  return lines.join("\n");
+};
+
+/**
+ * Tells the model where it stands on its single clarifying question.
+ *
+ * This is the prompt half of the one-probe guarantee; the enforcing half is in
+ * `route.ts`, which pins `toolChoice` to `search_products` when the probe is
+ * spent. The prompt exists so the forced call is not a surprise to the model.
+ */
+export const buildProbeDirectiveBlock = (probe: ProbeState): string => {
+  if (probe.hasSearched) {
+    return [
+      "",
+      "",
+      "# Interview status",
+      "You have already delivered products in this conversation. The interview is over — answer, compare, or run a new search as the user asks, but do not restart questioning.",
+    ].join("\n");
   }
 
-  return `\n\n# Known user profile so far\n${lines.join("\n")}`;
+  if (probe.mustSearchNow) {
+    return [
+      "",
+      "",
+      "# Interview status",
+      "You have already used your one clarifying question. Do NOT ask another. Search now with the best keywords you can form from what they have told you, and be upfront in your answer about anything you had to assume.",
+    ].join("\n");
+  }
+
+  if (probe.probeAllowed) {
+    return [
+      "",
+      "",
+      "# Interview status",
+      "You have not asked anything yet, so you may spend your single clarifying question now — or skip it and search immediately if you already know enough. You do not get a second one.",
+    ].join("\n");
+  }
+
+  return [
+    "",
+    "",
+    "# Interview status",
+    "Your clarifying question is spent. Search as soon as there is anything to search on.",
+  ].join("\n");
 };
 
 export const buildKnownProductsBlock = (

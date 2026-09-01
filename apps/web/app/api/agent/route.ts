@@ -16,8 +16,16 @@ import {
 import {
   AGENT_SYSTEM_PROMPT,
   buildKnownProductsBlock,
-  buildSystemStateBlock,
+  buildProbeDirectiveBlock,
+  buildRequirementsBlock,
 } from "./prompt";
+import {
+  assessProbeState,
+  createRequirementsHandle,
+  deriveUserRequirements,
+  fallbackRequirements,
+  recentUserText,
+} from "./requirements";
 import { createAgentSession, createAgentTools, type AgentEvent } from "./tools";
 import { isAgentRequestBody } from "./types";
 
@@ -47,7 +55,7 @@ export async function POST(request: Request) {
       return Response.json(
         {
           error:
-            "Invalid body. Expected { messages: ChatMessage[], systemState?: object, knownProducts?: AmazonScrapeResult[] }.",
+            "Invalid body. Expected { messages: ChatMessage[], knownProducts?: AmazonScrapeResult[] }.",
         },
         { status: 400 },
       );
@@ -55,37 +63,50 @@ export async function POST(request: Request) {
 
     const knownProducts = body.knownProducts ?? [];
 
-    const system = [
-      AGENT_SYSTEM_PROMPT,
-      buildSystemStateBlock(body.systemState),
-      buildKnownProductsBlock(knownProducts),
-    ]
-      .filter(Boolean)
-      .join("");
-
-    const messages: ModelMessage[] = body.messages
+    const history = body.messages
       .slice(-MAX_HISTORY_MESSAGES)
-      .filter((message) => message.content.trim().length > 0)
-      .map((message) => ({ role: message.role, content: message.content }));
+      .filter((message) => message.content.trim().length > 0);
+
+    const messages: ModelMessage[] = history.map((message) => ({
+      role: message.role,
+      content: message.content,
+    }));
 
     if (messages.length === 0) {
       return Response.json({ error: "No usable messages provided." }, { status: 400 });
     }
 
     /*
-     * The reranker judges candidates against what the user actually said, in
-     * their own words — not a rebuilt slot summary. Recent user turns carry the
-     * requirements ("quiet", "runs Solidworks", "lasts a lecture day") that a
-     * fixed schema would have dropped.
+     * The one-probe guarantee, recomputed deterministically from history. This
+     * is the code half — `prepareStep` below pins the first step to
+     * search_products once the probe is spent, so "at most one clarifying
+     * question" cannot be talked out of by the model.
      */
-    const userIntent = messages
-      .filter((message) => message.role === "user")
-      .slice(-4)
-      .map((message) =>
-        typeof message.content === "string" ? message.content : "",
-      )
+    const probe = assessProbeState(history, knownProducts);
+
+    const baseSystem = [
+      AGENT_SYSTEM_PROMPT,
+      buildKnownProductsBlock(knownProducts),
+      buildProbeDirectiveBlock(probe),
+    ]
       .filter(Boolean)
-      .join("\n");
+      .join("");
+
+    /*
+     * Open-ended requirement extraction. Started HERE, not awaited: it runs
+     * beside the agent's first model step rather than in front of it, so the
+     * user never waits on a serial round-trip. Consumers are the tool layer
+     * (which cannot run before the first step finishes, so the value is there
+     * by then) and later-step prompt assembly, which only reads it if resolved.
+     */
+    const requirementsFallback = fallbackRequirements(history);
+    const requirements = createRequirementsHandle(
+      deriveUserRequirements(history),
+      requirementsFallback,
+    );
+
+    /* Raw user words: the reranker's grounding text and every fallback path. */
+    const rawUserText = recentUserText(history);
 
     const stream = createUIMessageStream<AgentUIMessage>({
       execute: ({ writer }) => {
@@ -93,7 +114,8 @@ export async function POST(request: Request) {
         const cache = createToolResultCache();
         const budget = createUsageBudget();
         const tools = createAgentTools({
-          userIntent,
+          requirements,
+          rawUserText,
           session,
           cache,
           budget,
@@ -105,7 +127,7 @@ export async function POST(request: Request) {
         const result = streamText({
           model: google("gemini-2.5-flash"),
           temperature: 0.45,
-          system,
+          system: baseSystem,
           messages,
           tools,
           // Hard step ceiling: after this the loop stops and the model's text stands.
@@ -119,7 +141,31 @@ export async function POST(request: Request) {
               return { activeTools: [], toolChoice: "none" };
             }
 
-            return undefined;
+            /*
+             * Non-blocking read: on step 0 the extraction is usually still in
+             * flight and this is null, which is fine — the raw conversation is
+             * already in `messages`. From step 1 on it is resolved and the
+             * structured block joins the system prompt.
+             */
+            const resolved = requirements.peek();
+            const system = resolved
+              ? `${baseSystem}${buildRequirementsBlock(resolved)}`
+              : undefined;
+
+            /*
+             * THE ONE-PROBE GUARANTEE. The clarifying question is already spent
+             * and there is enough signal to search, so the first step is pinned
+             * to search_products. The model cannot answer with another question
+             * because it is not being allowed to produce text on this step.
+             */
+            if (stepNumber === 0 && probe.mustSearchNow && !session.hasSearched()) {
+              return {
+                ...(system ? { system } : {}),
+                toolChoice: { type: "tool" as const, toolName: "search_products" as const },
+              };
+            }
+
+            return system ? { system } : undefined;
           },
           onStepFinish: ({ usage }) => {
             budget.record(usage);
