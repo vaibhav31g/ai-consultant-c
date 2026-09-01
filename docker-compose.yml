@@ -1,0 +1,32 @@
+services:
+  scraper:
+    build:
+      context: ./services/scraper
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  web:
+    build:
+      context: ./apps/web
+    ports:
+      - "3000:3000"
+    env_file:
+      - ./apps/web/.env.local
+    environment:
+      NEXT_PUBLIC_SCRAPER_API_BASE_URL: http://scraper:8000
+    depends_on:
+      scraper:
+        condition: service_healthy
+    restart: unless-stopped

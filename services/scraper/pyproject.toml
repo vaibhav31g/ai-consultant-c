@@ -1,0 +1,16 @@
+[project]
+name = "ai-consultant-scraper"
+version = "0.1.0"
+description = "FastAPI scraper service for AI Consultant"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi",
+  "uvicorn",
+  "scrapling[fetchers]",
+  "httpx",
+  "beautifulsoup4",
+  "youtube-transcript-api",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

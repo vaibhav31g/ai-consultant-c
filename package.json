@@ -1,0 +1,25 @@
+{
+  "name": "ai-consultant",
+  "version": "0.1.0",
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  },
+  "workspaces": [
+    "apps/*"
+  ],
+  "scripts": {
+    "setup": "node scripts/setup.mjs",
+    "dev": "npm run setup && concurrently --kill-others-on-fail --names web,scraper --prefix-colors blue,green \"node scripts/run-web.mjs\" \"node scripts/run-scraper.mjs\"",
+    "dev:web": "node scripts/run-web.mjs",
+    "dev:scraper": "node scripts/run-scraper.mjs",
+    "build": "npm run build --workspace=@ai-consultant/web",
+    "start": "npm run start --workspace=@ai-consultant/web",
+    "lint": "npm run lint --workspace=@ai-consultant/web",
+    "test": "npm run test:scraper",
+    "test:scraper": "node scripts/setup.mjs && node scripts/test-scraper.mjs"
+  },
+  "devDependencies": {
+    "concurrently": "^9.2.1"
+  }
+}
