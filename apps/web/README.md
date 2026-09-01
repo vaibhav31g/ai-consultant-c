@@ -44,10 +44,7 @@ npm run start
 
 | Route | Purpose |
 |-------|---------|
-| `/api/chat` | General chat |
-| `/api/assistant-turn` | Multi-turn assistant |
-| `/api/keywords` | Extract search keywords |
-| `/api/analyze` | Product analysis |
+| `/api/agent` | Streaming tool-calling agent loop (search, refine, reviews, compare) |
 | `/api/youtube-review` | YouTube review verification |
 
 Product search and review features require the scraper service. It starts automatically with `npm run dev`. See [services/scraper/README.md](../../services/scraper/README.md).

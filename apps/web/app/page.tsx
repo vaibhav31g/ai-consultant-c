@@ -16,38 +16,10 @@ type AmazonScrapeResult = {
   url: string;
 };
 
-type ScrapeApiResponse = {
-  data: AmazonScrapeResult[];
-};
-
 type ChatMessage = {
   id: string;
   role: "user" | "assistant";
   content: string;
-};
-
-type SystemState = {
-  budget: string | null;
-  screen: string | null;
-  ram: string | null;
-  size: string | null;
-  storage: string | null;
-  productType: string | null;
-  useCase: string | null;
-  brand: string | null;
-  gpu: string | null;
-  cpu: string | null;
-  os: string | null;
-  extras: string[];
-  preferenceProbePending: boolean;
-};
-
-type AssistantTurnApiResponse = {
-  intent: "INTENT_SEARCH" | "INTENT_INTERVIEW" | "INTENT_ANALYZE";
-  shouldStartSearch: boolean;
-  assistantMessage: string;
-  updatedSystemState: SystemState;
-  queryForKeywords: string | null;
 };
 
 type RedditSentimentResponse = {
@@ -79,26 +51,7 @@ type ProductSignalEntry = {
   debugParagraphs?: string[];
 };
 
-const DEFAULT_SYSTEM_STATE: SystemState = {
-  budget: null,
-  screen: null,
-  ram: null,
-  size: null,
-  storage: null,
-  productType: null,
-  useCase: null,
-  brand: null,
-  gpu: null,
-  cpu: null,
-  os: null,
-  extras: [],
-  preferenceProbePending: false,
-};
-
 const makeId = () => `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-const SCRAPER_API_BASE_URL =
-  process.env.NEXT_PUBLIC_SCRAPER_API_BASE_URL ?? "http://localhost:8000";
-const AMAZON_SCRAPE_PAGE_SIZE = 48;
 
 const isAmazonScrapeResult = (value: unknown): value is AmazonScrapeResult => {
   if (!value || typeof value !== "object") {
@@ -112,65 +65,6 @@ const isAmazonScrapeResult = (value: unknown): value is AmazonScrapeResult => {
     typeof candidate.title === "string" &&
     typeof candidate.price === "string" &&
     typeof candidate.url === "string"
-  );
-};
-
-const isScrapeApiResponse = (value: unknown): value is ScrapeApiResponse => {
-  if (!value || typeof value !== "object") {
-    return false;
-  }
-
-  const candidate = value as Partial<ScrapeApiResponse>;
-
-  return Array.isArray(candidate.data) && candidate.data.every(isAmazonScrapeResult);
-};
-
-const isNullableString = (value: unknown): value is string | null =>
-  value === null || typeof value === "string";
-
-const isSystemState = (value: unknown): value is SystemState => {
-  if (!value || typeof value !== "object") {
-    return false;
-  }
-
-  const candidate = value as Partial<SystemState>;
-
-  return (
-    isNullableString(candidate.budget) &&
-    isNullableString(candidate.screen) &&
-    isNullableString(candidate.ram) &&
-    isNullableString(candidate.size) &&
-    isNullableString(candidate.storage) &&
-    isNullableString(candidate.productType) &&
-    isNullableString(candidate.useCase) &&
-    isNullableString(candidate.brand) &&
-    isNullableString(candidate.gpu) &&
-    isNullableString(candidate.cpu) &&
-    isNullableString(candidate.os) &&
-    Array.isArray(candidate.extras) &&
-    candidate.extras.every((item) => typeof item === "string") &&
-    typeof candidate.preferenceProbePending === "boolean"
-  );
-};
-
-const isAssistantTurnApiResponse = (
-  value: unknown,
-): value is AssistantTurnApiResponse => {
-  if (!value || typeof value !== "object") {
-    return false;
-  }
-
-  const candidate = value as Partial<AssistantTurnApiResponse>;
-
-  return (
-    (candidate.intent === "INTENT_SEARCH" ||
-      candidate.intent === "INTENT_INTERVIEW" ||
-      candidate.intent === "INTENT_ANALYZE") &&
-    typeof candidate.shouldStartSearch === "boolean" &&
-    typeof candidate.assistantMessage === "string" &&
-    isSystemState(candidate.updatedSystemState) &&
-    (candidate.queryForKeywords === null ||
-      typeof candidate.queryForKeywords === "string")
   );
 };
 
@@ -272,12 +166,6 @@ const readErrorMessage = (payload: unknown, fallback: string): string => {
   return fallback;
 };
 
-const toApiMessageHistory = (history: ChatMessage[]) =>
-  history.slice(-8).map((message) => ({
-    role: message.role,
-    content: message.content,
-  }));
-
 const extractAmazonAsins = (content: string): string[] => {
   const regex = /https:\/\/amazon\.ca\/dp\/([A-Z0-9]{10})/gi;
   const matches: string[] = [];
@@ -321,131 +209,6 @@ const selectRecommendedProducts = (
   }
 
   return scrapedData.slice(0, 3);
-};
-
-const PRODUCT_REFERENCE_STOP_WORDS = new Set([
-  "gaming",
-  "laptop",
-  "notebook",
-  "geforce",
-  "nvidia",
-  "intel",
-  "amd",
-  "core",
-  "ultra",
-  "ryzen",
-  "rtx",
-  "ram",
-  "ssd",
-  "tb",
-  "gb",
-  "fhd",
-  "qhd",
-  "wqxga",
-  "oled",
-  "ips",
-  "screen",
-  "display",
-  "windows",
-  "inch",
-  "with",
-  "for",
-]);
-
-const tokenizeReferenceText = (value: string): string[] =>
-  value
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
-
-const extractProductReferenceTokens = (product: AmazonScrapeResult): string[] => {
-  const rawTokens = tokenizeReferenceText(product.title);
-  const brandToken = rawTokens[0] ?? "";
-  const filtered = rawTokens.filter((token) => {
-    if (/^\d+$/.test(token)) {
-      return false;
-    }
-    if (PRODUCT_REFERENCE_STOP_WORDS.has(token)) {
-      return false;
-    }
-    if (token.length < 3 && token !== brandToken) {
-      return false;
-    }
-    return true;
-  });
-
-  return Array.from(new Set(filtered)).slice(0, 8);
-};
-
-const resolveMentionedProducts = (
-  userQuery: string,
-  products: AmazonScrapeResult[],
-): AmazonScrapeResult[] => {
-  if (products.length <= 1) {
-    return products.slice(0, 1);
-  }
-
-  const normalizedQuery = userQuery.toLowerCase();
-  const ordinalPatterns = [
-    { index: 0, pattern: /\b(?:first|1st)\b/ },
-    { index: 1, pattern: /\b(?:second|2nd)\b/ },
-    { index: 2, pattern: /\b(?:third|3rd)\b/ },
-  ];
-  const ordinalMatches = ordinalPatterns
-    .filter(({ pattern, index }) => pattern.test(normalizedQuery) && products[index])
-    .map(({ index }) => products[index]);
-
-  if (ordinalMatches.length > 0) {
-    return ordinalMatches;
-  }
-
-  const queryTokens = tokenizeReferenceText(userQuery).filter(
-    (token) =>
-      !PRODUCT_REFERENCE_STOP_WORDS.has(token) &&
-      !/^\d+$/.test(token) &&
-      token.length >= 2,
-  );
-
-  if (queryTokens.length === 0) {
-    return products.slice(0, 3);
-  }
-
-  const scored = products
-    .map((product) => {
-      const referenceTokens = extractProductReferenceTokens(product);
-      const tokenSet = new Set(referenceTokens);
-      const matchedTokens = queryTokens.filter((token) => tokenSet.has(token)).length;
-      const alias = referenceTokens.slice(0, 2).join(" ");
-      const aliasBonus = alias && normalizedQuery.includes(alias) ? 2 : 0;
-
-      return {
-        product,
-        score: matchedTokens + aliasBonus,
-      };
-    })
-    .filter((entry) => entry.score > 0)
-    .sort((left, right) => right.score - left.score);
-
-  if (scored.length === 0) {
-    return products.slice(0, 3);
-  }
-
-  if (scored.length === 1) {
-    return [scored[0].product];
-  }
-
-  if (scored[0].score > scored[1].score) {
-    return [scored[0].product];
-  }
-
-  const asksForComparison = /\b(compare|vs\.?|versus|and|between)\b/.test(normalizedQuery);
-  if (asksForComparison) {
-    return scored.map((entry) => entry.product).slice(0, 3);
-  }
-
-  return products.slice(0, 3);
 };
 
 const REDDIT_SPEC_STOP_PATTERN =
@@ -864,30 +627,175 @@ const appendProductSignalSections = (
   return result;
 };
 
+/* ------------------------------------------------------------------ */
+/* Agent stream (/api/agent) — custom data-part contract                */
+/* ------------------------------------------------------------------ */
+
+type AgentActivityPhase =
+  | "thinking"
+  | "keywords"
+  | "scraping"
+  | "reviews"
+  | "consulting";
+
+type AgentActivityEvent = {
+  kind: "activity";
+  phase: AgentActivityPhase;
+  label: string;
+};
+
+type AgentProductsEvent = {
+  kind: "products";
+  keywords: string;
+  products: AmazonScrapeResult[];
+};
+
+type AgentReviewEvent = {
+  kind: "review";
+  asin: string | null;
+  title: string;
+  reddit: RedditSentimentResponse | null;
+  youtube: YouTubeReviewResponse | null;
+};
+
+type AgentEvent = AgentActivityEvent | AgentProductsEvent | AgentReviewEvent;
+
+const dedupeProductsByAsin = (products: AmazonScrapeResult[]): AmazonScrapeResult[] => {
+  const seen = new Set<string>();
+  const unique: AmazonScrapeResult[] = [];
+
+  for (const product of products) {
+    const key = product.asin.toUpperCase();
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    unique.push(product);
+  }
+
+  return unique;
+};
+
+const TOOL_ACTIVITY_LABELS: Record<string, string> = {
+  search_products: "Searching Amazon...",
+  refine_search: "Refining the search...",
+  get_review_signals: "Checking Reddit + YouTube reviews...",
+  compare_products: "Comparing the shortlist...",
+};
+
+const isAgentActivityPhase = (value: unknown): value is AgentActivityPhase =>
+  value === "thinking" ||
+  value === "keywords" ||
+  value === "scraping" ||
+  value === "reviews" ||
+  value === "consulting";
+
+const isAgentEvent = (value: unknown): value is AgentEvent => {
+  if (!value || typeof value !== "object") {
+    return false;
+  }
+
+  const candidate = value as { kind?: unknown };
+
+  if (candidate.kind === "activity") {
+    const activity = value as Partial<AgentActivityEvent>;
+    return isAgentActivityPhase(activity.phase) && typeof activity.label === "string";
+  }
+
+  if (candidate.kind === "products") {
+    const products = value as Partial<AgentProductsEvent>;
+    return (
+      typeof products.keywords === "string" &&
+      Array.isArray(products.products) &&
+      products.products.every(isAmazonScrapeResult)
+    );
+  }
+
+  if (candidate.kind === "review") {
+    const review = value as Partial<AgentReviewEvent>;
+    return (
+      (review.asin === null || typeof review.asin === "string") &&
+      typeof review.title === "string" &&
+      (review.reddit === null || isRedditSentimentResponse(review.reddit)) &&
+      (review.youtube === null || isYouTubeReviewResponse(review.youtube))
+    );
+  }
+
+  return false;
+};
+
+/**
+ * Turns streamed review events into the "Word on the street" blocks the message
+ * renderer already understands. The 75/25 YouTube/Reddit blend used for the copy
+ * lives in formatSentimentFusionParagraph and is unchanged.
+ */
+const buildProductSignalEntries = (
+  reviewEvents: AgentReviewEvent[],
+  products: AmazonScrapeResult[],
+): ProductSignalEntry[] => {
+  const byAsin = new Map(products.map((item) => [item.asin.toUpperCase(), item]));
+  const entries: ProductSignalEntry[] = [];
+  const seen = new Set<string>();
+
+  for (const event of reviewEvents) {
+    const asin = event.asin?.toUpperCase() ?? "";
+    const product =
+      (asin ? byAsin.get(asin) : undefined) ??
+      ({
+        asin: asin || event.title,
+        title: event.title,
+        price: "",
+        url: "",
+      } satisfies AmazonScrapeResult);
+
+    const dedupeKey = product.asin.toUpperCase();
+    if (seen.has(dedupeKey)) {
+      continue;
+    }
+    seen.add(dedupeKey);
+
+    const fusionParagraph = formatSentimentFusionParagraph(
+      event.reddit ?? undefined,
+      event.youtube ?? undefined,
+    );
+
+    if (!fusionParagraph.trim()) {
+      continue;
+    }
+
+    entries.push({ product, fusionParagraph });
+  }
+
+  return entries;
+};
+
 export default function Home() {
   const [query, setQuery] = useState("");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [systemState, setSystemState] = useState<SystemState>(DEFAULT_SYSTEM_STATE);
   const [isThinking, setIsThinking] = useState(false);
   const [isExtractingKeywords, setIsExtractingKeywords] = useState(false);
   const [isScraping, setIsScraping] = useState(false);
   const [isConsulting, setIsConsulting] = useState(false);
+  const [agentActivity, setAgentActivity] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [lastScrapedItems, setLastScrapedItems] = useState<AmazonScrapeResult[] | null>(null);
   const [lastRecommendedItems, setLastRecommendedItems] = useState<AmazonScrapeResult[] | null>(
     null,
   );
 
-  const pendingQueryRef = useRef<string | null>(null);
   const scrollAnchorRef = useRef<HTMLDivElement | null>(null);
-  const activeAssistantMessageIdRef = useRef<string | null>(null);
-  const systemStateRef = useRef<SystemState>(DEFAULT_SYSTEM_STATE);
+  const lastScrapedItemsRef = useRef<AmazonScrapeResult[] | null>(null);
+  const lastRecommendedItemsRef = useRef<AmazonScrapeResult[] | null>(null);
 
   const isBusy = isThinking || isExtractingKeywords || isScraping || isConsulting;
 
   useEffect(() => {
-    systemStateRef.current = systemState;
-  }, [systemState]);
+    lastScrapedItemsRef.current = lastScrapedItems;
+  }, [lastScrapedItems]);
+
+  useEffect(() => {
+    lastRecommendedItemsRef.current = lastRecommendedItems;
+  }, [lastRecommendedItems]);
 
   useEffect(() => {
     scrollAnchorRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -901,41 +809,195 @@ export default function Home() {
     );
   };
 
-  const requestConsultantResponse = async (
-    userQuery: string,
-    scrapedData: AmazonScrapeResult[],
+  const applyActivityPhase = (phase: AgentActivityPhase) => {
+    switch (phase) {
+      case "keywords":
+        setIsThinking(false);
+        setIsExtractingKeywords(true);
+        setIsScraping(false);
+        setIsConsulting(false);
+        break;
+      case "scraping":
+        setIsThinking(false);
+        setIsExtractingKeywords(false);
+        setIsScraping(true);
+        setIsConsulting(false);
+        break;
+      case "reviews":
+      case "consulting":
+        setIsThinking(false);
+        setIsExtractingKeywords(false);
+        setIsScraping(false);
+        setIsConsulting(true);
+        break;
+      case "thinking":
+      default:
+        setIsThinking(true);
+        setIsExtractingKeywords(false);
+        setIsScraping(false);
+        setIsConsulting(false);
+        break;
+    }
+  };
+
+  const clearBusyFlags = () => {
+    setIsThinking(false);
+    setIsExtractingKeywords(false);
+    setIsScraping(false);
+    setIsConsulting(false);
+    setAgentActivity(null);
+  };
+
+  /**
+   * Runs one turn of the tool-calling agent and consumes its UI message stream.
+   * Text deltas stream into the assistant bubble; custom `data-agent` parts drive
+   * the loading flags, the product list, and the review signal sections.
+   */
+  const runAgentTurn = async (
+    history: ChatMessage[],
     assistantMessageId: string,
-    messageHistory: ChatMessage[],
-  ): Promise<string> => {
-    const response = await fetch("/api/chat", {
+  ): Promise<void> => {
+    // Recommended picks first so follow-up "compare these" turns resolve them.
+    const knownProducts = dedupeProductsByAsin([
+      ...(lastRecommendedItemsRef.current ?? []),
+      ...(lastScrapedItemsRef.current ?? []),
+    ]).slice(0, 24);
+
+    const response = await fetch("/api/agent", {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        query: userQuery,
-        scrapedData,
-        messages: messageHistory.map((m) => ({ role: m.role, content: m.content })),
-        systemState: systemStateRef.current,
+        messages: history.map((message) => ({
+          role: message.role,
+          content: message.content,
+        })),
+        knownProducts,
       }),
     });
 
     if (!response.ok) {
-      const fallback = "The consultant API request failed.";
-      const text = await response.text();
-      throw new Error(text || fallback);
+      const payload = await safeParseJson(response);
+      throw new Error(readErrorMessage(payload, "The agent API request failed."));
     }
 
     if (!response.body) {
-      const fullText = await response.text();
-      const normalized = fullText.trim();
-      replaceAssistantMessage(assistantMessageId, normalized);
-      return normalized;
+      throw new Error("The agent API returned an empty stream.");
     }
 
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
+
+    let buffer = "";
     let streamedText = "";
+    let hasStreamedText = false;
+    let streamError: string | null = null;
+    let searchedProducts: AmazonScrapeResult[] | null = null;
+    const reviewEvents: AgentReviewEvent[] = [];
+
+    const handleEvent = (event: AgentEvent) => {
+      if (event.kind === "activity") {
+        // Later tool steps re-arm the loading pills; the next text delta clears them.
+        hasStreamedText = false;
+        applyActivityPhase(event.phase);
+        setAgentActivity(event.label);
+        return;
+      }
+
+      if (event.kind === "products") {
+        searchedProducts = event.products;
+        lastScrapedItemsRef.current = event.products;
+        setLastScrapedItems(event.products);
+        return;
+      }
+
+      reviewEvents.push(event);
+    };
+
+    const handleChunk = (chunk: unknown) => {
+      if (!chunk || typeof chunk !== "object") {
+        return;
+      }
+
+      const type = (chunk as { type?: unknown }).type;
+
+      if (type === "text-delta") {
+        const delta = (chunk as { delta?: unknown }).delta;
+        if (typeof delta === "string" && delta) {
+          if (!hasStreamedText) {
+            hasStreamedText = true;
+            clearBusyFlags();
+          }
+          streamedText += delta;
+          replaceAssistantMessage(assistantMessageId, streamedText);
+        }
+        return;
+      }
+
+      if (type === "data-agent") {
+        const data = (chunk as { data?: unknown }).data;
+        if (isAgentEvent(data)) {
+          handleEvent(data);
+        }
+        return;
+      }
+
+      if (type === "tool-input-available") {
+        const toolName = (chunk as { toolName?: unknown }).toolName;
+        if (typeof toolName === "string") {
+          setAgentActivity(TOOL_ACTIVITY_LABELS[toolName] ?? `Running ${toolName}`);
+          applyActivityPhase(toolName === "get_review_signals" ? "reviews" : "scraping");
+        }
+        return;
+      }
+
+      if (type === "error") {
+        const errorText = (chunk as { errorText?: unknown }).errorText;
+        if (typeof errorText === "string" && errorText) {
+          streamError = errorText;
+        }
+      }
+    };
+
+    const flushBuffer = (final: boolean) => {
+      while (true) {
+        const boundary = buffer.indexOf("\n\n");
+        if (boundary === -1) {
+          break;
+        }
+
+        const block = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+
+        for (const line of block.split("\n")) {
+          if (!line.startsWith("data:")) {
+            continue;
+          }
+
+          const payload = line.slice(5).trim();
+          if (!payload || payload === "[DONE]") {
+            continue;
+          }
+
+          try {
+            handleChunk(JSON.parse(payload));
+          } catch {
+            // Ignore malformed frames rather than killing the whole stream.
+          }
+        }
+      }
+
+      if (final && buffer.trim().startsWith("data:")) {
+        const payload = buffer.trim().slice(5).trim();
+        if (payload && payload !== "[DONE]") {
+          try {
+            handleChunk(JSON.parse(payload));
+          } catch {
+            // Ignore trailing partial frame.
+          }
+        }
+        buffer = "";
+      }
+    };
 
     while (true) {
       const { done, value } = await reader.read();
@@ -944,347 +1006,39 @@ export default function Home() {
         break;
       }
 
-      streamedText += decoder.decode(value, { stream: true });
-      replaceAssistantMessage(assistantMessageId, streamedText);
+      buffer += decoder.decode(value, { stream: true });
+      flushBuffer(false);
     }
 
-    streamedText += decoder.decode();
-    const normalized = streamedText.trim() || "No recommendation returned.";
-    replaceAssistantMessage(assistantMessageId, normalized);
-    return normalized;
-  };
+    buffer += decoder.decode();
+    flushBuffer(true);
 
-  const requestAssistantTurn = async (
-    userMessage: string,
-    messageHistory: ChatMessage[],
-    candidateProducts: AmazonScrapeResult[],
-  ): Promise<AssistantTurnApiResponse> => {
-    const response = await fetch("/api/assistant-turn", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        userMessage,
-        recentMessages: toApiMessageHistory(messageHistory),
-        systemState: systemStateRef.current,
-        candidateProducts,
-      }),
-    });
-
-    const payload = await safeParseJson(response);
-
-    if (!response.ok) {
-      throw new Error(readErrorMessage(payload, "Failed to process assistant turn."));
+    if (streamError && !streamedText.trim()) {
+      throw new Error(streamError);
     }
 
-    if (!isAssistantTurnApiResponse(payload)) {
-      throw new Error("Assistant turn API returned an invalid response.");
+    const finalText = streamedText.trim();
+
+    if (!finalText) {
+      throw new Error("The agent returned an empty response.");
     }
 
-    return payload;
-  };
+    const productPool = searchedProducts ?? lastScrapedItemsRef.current ?? [];
 
-  const extractSearchKeywords = async (
-    seedQuery: string,
-    messageHistory: ChatMessage[],
-    nextSystemState: SystemState,
-  ): Promise<string> => {
-    const response = await fetch("/api/keywords", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        userMessage: seedQuery,
-        recentMessages: toApiMessageHistory(messageHistory),
-        systemState: nextSystemState,
-      }),
-    });
-
-    const payload = await safeParseJson(response);
-
-    if (!response.ok) {
-      throw new Error(
-        readErrorMessage(payload, "Failed to extract search keywords."),
-      );
-    }
-
-    const keywords =
-      payload &&
-      typeof payload === "object" &&
-      "keywords" in payload &&
-      typeof (payload as { keywords: unknown }).keywords === "string"
-        ? (payload as { keywords: string }).keywords
-        : seedQuery;
-
-    const trimmed = keywords.trim();
-
-    if (!trimmed) {
-      throw new Error("Keyword extractor returned an empty query.");
-    }
-
-    return trimmed;
-  };
-
-  const requestAnalyzeResponse = async (
-    userQuery: string,
-    products: AmazonScrapeResult[],
-    messageHistory: ChatMessage[],
-  ): Promise<string> => {
-    const response = await fetch("/api/analyze", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        query: userQuery,
-        products,
-        messages: toApiMessageHistory(messageHistory),
-        systemState: systemStateRef.current,
-      }),
-    });
-
-    const payload = await safeParseJson(response);
-
-    if (!response.ok) {
-      throw new Error(readErrorMessage(payload, "Failed to analyze compared products."));
-    }
-
-    const analysis =
-      payload &&
-      typeof payload === "object" &&
-      "analysis" in payload &&
-      typeof (payload as { analysis: unknown }).analysis === "string"
-        ? (payload as { analysis: string }).analysis.trim()
-        : "";
-
-    if (!analysis) {
-      throw new Error("Analyze API returned an empty response.");
-    }
-
-    return analysis;
-  };
-
-  const requestAmazonScrape = async (
-    keywords: string,
-    limit = AMAZON_SCRAPE_PAGE_SIZE,
-  ): Promise<AmazonScrapeResult[]> => {
-    const base = SCRAPER_API_BASE_URL.replace(/\/+$/, "");
-    const params = new URLSearchParams({
-      keywords,
-      limit: String(limit),
-    });
-    const response = await fetch(`${base}/scrape?${params.toString()}`);
-    const payload = await safeParseJson(response);
-
-    if (!response.ok) {
-      throw new Error(readErrorMessage(payload, "Scraper API request failed."));
-    }
-
-    if (!isScrapeApiResponse(payload)) {
-      throw new Error("Scraper API returned an invalid response.");
-    }
-
-    return payload.data;
-  };
-
-  const requestRedditSentiment = async (
-    modelName: string,
-  ): Promise<RedditSentimentResponse> => {
-    const sanitized = sanitizeTitleForReddit(modelName);
-    const base = SCRAPER_API_BASE_URL.replace(/\/+$/, "");
-    const params = new URLSearchParams({ model_name: sanitized });
-
-    const response = await fetch(
-      `${base}/api/verify-sentiment?${params.toString()}`,
-    );
-    const payload = await safeParseJson(response);
-
-    if (!response.ok) {
-      throw new Error(
-        readErrorMessage(payload, "Failed to verify Reddit sentiment."),
-      );
-    }
-
-    if (!isRedditSentimentResponse(payload)) {
-      throw new Error("Reddit sentiment API returned an invalid response.");
-    }
-
-    return payload;
-  };
-
-  const requestYouTubeReview = async (
-    modelName: string,
-  ): Promise<YouTubeReviewResponse> => {
-    const sanitized = sanitizeTitleForReddit(modelName);
-    const params = new URLSearchParams({ model_name: sanitized });
-
-    const response = await fetch(`/api/youtube-review?${params.toString()}`);
-    const payload = await safeParseJson(response);
-
-    if (!response.ok) {
-      throw new Error(
-        readErrorMessage(payload, "Failed to verify YouTube review signal."),
-      );
-    }
-
-    if (!isYouTubeReviewResponse(payload)) {
-      throw new Error("YouTube review API returned an invalid response.");
-    }
-
-    return payload;
-  };
-
-  const handleScrapeSuccess = async (scrapedData: AmazonScrapeResult[]) => {
-    const currentQuery = pendingQueryRef.current;
-
-    if (!currentQuery) {
-      return;
-    }
-
-    setError(null);
-    setLastScrapedItems(scrapedData);
-    setIsScraping(false);
-    setIsConsulting(true);
-
-    const assistantMessageId = makeId();
-    activeAssistantMessageIdRef.current = assistantMessageId;
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: assistantMessageId,
-        role: "assistant",
-        content: "",
-      },
-    ]);
-
-    try {
-      const messagesAtScrapeTime = [
-        ...messages,
-        { id: assistantMessageId, role: "assistant" as const, content: "" },
-      ];
-
-      const recommendationText = await requestConsultantResponse(
-        currentQuery,
-        scrapedData,
-        assistantMessageId,
-        messagesAtScrapeTime,
-      );
-
-      const recommendedProducts = selectRecommendedProducts(
-        recommendationText,
-        scrapedData,
-      );
-      if (recommendedProducts.length > 0) {
-        setLastRecommendedItems(recommendedProducts);
+    if (productPool.length > 0) {
+      const recommended = selectRecommendedProducts(finalText, productPool);
+      if (recommended.length > 0) {
+        setLastRecommendedItems(recommended);
       }
-
-      const topWinners = (recommendedProducts.length > 0
-        ? recommendedProducts
-        : scrapedData.slice(0, 3)
-      ).slice(0, 3);
-
-      if (topWinners.length > 0) {
-        const verificationResults = await Promise.allSettled(
-          topWinners.map(async (product, index) => {
-            if (index > 0) {
-              await new Promise((r) => setTimeout(r, index * 1500));
-            }
-
-            const [redditResult, youtubeResult] = await Promise.allSettled([
-              requestRedditSentiment(product.title),
-              requestYouTubeReview(product.title),
-            ]);
-
-            return {
-              product,
-              redditResult,
-              youtubeResult,
-            };
-          }),
-        );
-
-        for (const result of verificationResults) {
-          if (result.status === "rejected") {
-            console.warn("[Signal verification] request failed:", result.reason);
-          }
-        }
-
-        const signalSections = verificationResults
-          .filter(
-            (
-              result,
-            ): result is PromiseFulfilledResult<{
-              product: AmazonScrapeResult;
-              redditResult: PromiseSettledResult<RedditSentimentResponse>;
-              youtubeResult: PromiseSettledResult<YouTubeReviewResponse>;
-            }> => result.status === "fulfilled",
-          )
-          .map((result) => {
-            const { product, redditResult, youtubeResult } = result.value;
-
-            if (redditResult.status === "rejected") {
-              console.warn(
-                "[Reddit sentiment] request failed:",
-                redditResult.reason,
-              );
-            }
-            if (youtubeResult.status === "rejected") {
-              console.warn(
-                "[YouTube review] request failed:",
-                youtubeResult.reason,
-              );
-            }
-
-            const debugParagraphs: string[] = [];
-            if (
-              process.env.NODE_ENV !== "production" &&
-              youtubeResult.status === "rejected"
-            ) {
-              const reason =
-                youtubeResult.reason instanceof Error
-                  ? youtubeResult.reason.message
-                  : String(youtubeResult.reason);
-              debugParagraphs.push(`YouTube review request failed: ${reason}`);
-            }
-
-            return {
-              product,
-              fusionParagraph: formatSentimentFusionParagraph(
-                redditResult.status === "fulfilled" ? redditResult.value : undefined,
-                youtubeResult.status === "fulfilled" ? youtubeResult.value : undefined,
-              ),
-              debugParagraphs,
-            };
-          })
-          .filter(
-            (entry) => Boolean(entry.fusionParagraph?.trim()),
-          );
-
-        if (signalSections.length > 0) {
-          const withCommunity = appendProductSignalSections(
-            recommendationText,
-            signalSections,
-          );
-          replaceAssistantMessage(assistantMessageId, withCommunity);
-        }
-      }
-    } catch (requestError) {
-      const message =
-        requestError instanceof Error
-          ? requestError.message
-          : "Failed to generate consultant recommendation.";
-
-      replaceAssistantMessage(assistantMessageId, `Error: ${message}`);
-      setError(message);
-    } finally {
-      pendingQueryRef.current = null;
-      activeAssistantMessageIdRef.current = null;
-      setIsConsulting(false);
     }
-  };
 
-  const handleScrapeError = (extensionError: string) => {
-    pendingQueryRef.current = null;
-    activeAssistantMessageIdRef.current = null;
-    setIsScraping(false);
-    setIsConsulting(false);
-    setError(extensionError);
+    const signalSections = buildProductSignalEntries(reviewEvents, productPool);
+    const withCommunity =
+      signalSections.length > 0
+        ? appendProductSignalSections(finalText, signalSections)
+        : finalText;
+
+    replaceAssistantMessage(assistantMessageId, withCommunity);
   };
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
@@ -1303,110 +1057,25 @@ export default function Home() {
       content: userMessage,
     };
     const historyWithUser = [...messages, userTurn];
-    setMessages(historyWithUser);
+    const assistantMessageId = makeId();
+
+    setMessages([
+      ...historyWithUser,
+      { id: assistantMessageId, role: "assistant", content: "" },
+    ]);
     setQuery("");
+    setAgentActivity(null);
     setIsThinking(true);
 
     try {
-      const candidateProductsForAnalyze = (
-        lastRecommendedItems && lastRecommendedItems.length > 0
-          ? lastRecommendedItems
-          : lastScrapedItems ?? []
-      ).slice(0, 3);
-
-      const turn = await requestAssistantTurn(
-        userMessage,
-        historyWithUser,
-        candidateProductsForAnalyze,
-      );
-      setSystemState(turn.updatedSystemState);
-      systemStateRef.current = turn.updatedSystemState;
-
-      if (turn.intent === "INTENT_ANALYZE") {
-        if (candidateProductsForAnalyze.length === 0) {
-          const fallbackMessage =
-            turn.assistantMessage.trim() ||
-            "I need products on the table before I can compare them. Give me the product type and your budget so I can pull options.";
-          setMessages((prev) => [
-            ...prev,
-            {
-              id: makeId(),
-              role: "assistant",
-              content: fallbackMessage,
-            },
-          ]);
-          pendingQueryRef.current = null;
-          return;
-        }
-
-        const resolvedProductsForAnalyze = resolveMentionedProducts(
-          userMessage,
-          candidateProductsForAnalyze,
-        );
-
-        const assistantMessageId = makeId();
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: assistantMessageId,
-            role: "assistant",
-            content: "",
-          },
-        ]);
-
-        const analysis = await requestAnalyzeResponse(
-          userMessage,
-          resolvedProductsForAnalyze,
-          historyWithUser,
-        );
-        replaceAssistantMessage(assistantMessageId, analysis);
-        pendingQueryRef.current = null;
-        return;
-      }
-
-      let historyAfterAssistant = historyWithUser;
-      const assistantReply = turn.assistantMessage.trim();
-
-      if (assistantReply) {
-        const assistantTurn: ChatMessage = {
-          id: makeId(),
-          role: "assistant",
-          content: assistantReply,
-        };
-        historyAfterAssistant = [...historyWithUser, assistantTurn];
-        setMessages(historyAfterAssistant);
-      }
-
-      if (turn.intent !== "INTENT_SEARCH" || !turn.shouldStartSearch) {
-        pendingQueryRef.current = null;
-        return;
-      }
-
-      const querySeed = (turn.queryForKeywords || userMessage).trim();
-      pendingQueryRef.current = querySeed;
-
-      setIsThinking(false);
-      setIsExtractingKeywords(true);
-      const searchKeywords = await extractSearchKeywords(
-        querySeed,
-        historyAfterAssistant,
-        turn.updatedSystemState,
-      );
-      setIsExtractingKeywords(false);
-      setIsScraping(true);
-      const scrapedData = await requestAmazonScrape(searchKeywords);
-      await handleScrapeSuccess(scrapedData);
+      await runAgentTurn(historyWithUser, assistantMessageId);
     } catch (err) {
-      setIsScraping(false);
-      setIsConsulting(false);
-      setIsExtractingKeywords(false);
-      setIsThinking(false);
-      const msg =
+      const message =
         err instanceof Error ? err.message : "Failed to process chat turn.";
-      handleScrapeError(msg);
-      pendingQueryRef.current = null;
+      replaceAssistantMessage(assistantMessageId, `Error: ${message}`);
+      setError(message);
     } finally {
-      setIsThinking(false);
+      clearBusyFlags();
     }
   };
 
@@ -1528,28 +1197,28 @@ export default function Home() {
               {isThinking && !isExtractingKeywords && !isScraping && !isConsulting && (
                 <div className="inline-flex items-center gap-3 rounded-full border border-cyan-300/20 bg-cyan-300/10 px-4 py-2 text-sm text-cyan-50">
                   <span className="h-2 w-2 animate-pulse rounded-full bg-cyan-300" />
-                  Thinking...
+                  {agentActivity ?? "Thinking..."}
                 </div>
               )}
 
               {isExtractingKeywords && (
                 <div className="inline-flex items-center gap-3 rounded-full border border-violet-300/20 bg-violet-300/10 px-4 py-2 text-sm text-violet-100">
                   <span className="h-2 w-2 animate-pulse rounded-full bg-violet-300" />
-                  Extracting search keywords...
+                  {agentActivity ?? "Extracting search keywords..."}
                 </div>
               )}
 
               {isScraping && (
                 <div className="inline-flex items-center gap-3 rounded-full border border-amber-300/20 bg-amber-300/10 px-4 py-2 text-sm text-amber-100">
                   <span className="h-2 w-2 animate-pulse rounded-full bg-amber-300" />
-                  Scouting deals...
+                  {agentActivity ?? "Scouting deals..."}
                 </div>
               )}
 
               {isConsulting && !isScraping && (
                 <div className="inline-flex items-center gap-3 rounded-full border border-cyan-300/20 bg-cyan-300/10 px-4 py-2 text-sm text-cyan-50">
                   <span className="h-2 w-2 animate-pulse rounded-full bg-cyan-300" />
-                  Analyzing scraped results...
+                  {agentActivity ?? "Analyzing scraped results..."}
                 </div>
               )}
 

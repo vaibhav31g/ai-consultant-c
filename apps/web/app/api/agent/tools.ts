@@ -1,0 +1,675 @@
+import { jsonSchema, tool } from "ai";
+
+import { getYouTubeReviewSummary } from "../youtube-review/service";
+import type { SummarizedYouTubeReviewResponse } from "../youtube-review/service";
+import {
+  REVIEW_TIMEOUT_MS,
+  SEARCH_TIMEOUT_MS,
+  clampSearchLimit,
+  isCompareProductsInput,
+  isGetReviewSignalsInput,
+  isRefineSearchInput,
+  isSearchProductsInput,
+  isToolErrorResult,
+  runWithTimeout,
+  toolError,
+  type ToolResultCache,
+  type UsageBudget,
+} from "./guardrails";
+import {
+  isRedditSentimentResponse,
+  isScrapeApiResponse,
+  readErrorMessage,
+  safeParseJson,
+  type AmazonScrapeResult,
+  type RedditSentimentResponse,
+} from "./types";
+
+const SCRAPER_API_BASE_URL =
+  process.env.NEXT_PUBLIC_SCRAPER_API_BASE_URL ?? "http://localhost:8000";
+
+const DEFAULT_SCRAPE_LIMIT = 48;
+/** How many products we hand back to the model per search (token control). */
+const MAX_PRODUCTS_TO_MODEL = 20;
+const MAX_TITLE_CHARS = 120;
+
+const scraperBase = () => SCRAPER_API_BASE_URL.replace(/\/+$/, "");
+
+/* ------------------------------------------------------------------ */
+/* Model-name sanitization (ported from the previous client pipeline)   */
+/* ------------------------------------------------------------------ */
+
+const REVIEW_SPEC_STOP_PATTERN =
+  /^(?:rtx|gtx|intel|amd|nvidia|geforce|core|ryzen|windows|ssd|ram|ddr\d|wi-?fi|bluetooth|ips|oled|mini-?led|uhd|qhd|fhd|wqxga|\d{2,3}hz|\d+(?:gb|tb)|backlit|rgb|\d{3,4}p)$/i;
+
+const REVIEW_DROP_TOKENS = new Set([
+  "amazon", "bundle", "computer", "desktop", "fhd", "gaming", "geforce",
+  "inch", "inches", "laptop", "new", "notebook", "pc", "qhd", "screen",
+  "series", "wqxga", "with", "for", "the", "and",
+]);
+
+export const sanitizeModelName = (title: string): string => {
+  const cleaned = title
+    .replace(/[[\]()|,:]+/g, " ")
+    .replace(/["'`]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const tokens = cleaned.split(" ");
+  const kept: string[] = [];
+
+  for (const raw of tokens) {
+    const bare = raw.replace(/^[.,]+|[.,]+$/g, "");
+    const lower = bare.toLowerCase();
+    if (!lower) continue;
+    if (REVIEW_SPEC_STOP_PATTERN.test(lower)) break;
+    if (REVIEW_DROP_TOKENS.has(lower)) continue;
+    if (/^\d+(?:gb|tb)$/i.test(lower)) break;
+    if (/^\d{2,3}hz$/i.test(lower)) break;
+    if (/^\d{3,4}p$/i.test(lower)) break;
+    if (kept.some((k) => k.toLowerCase() === lower)) continue;
+    kept.push(bare);
+    if (kept.length >= 6) break;
+  }
+
+  const result = kept.join(" ").trim();
+  return result.slice(0, 150) || title.slice(0, 150);
+};
+
+/* ------------------------------------------------------------------ */
+/* 75% YouTube / 25% Reddit blend (unchanged weighting)                 */
+/* ------------------------------------------------------------------ */
+
+const clampSentimentScore = (value: number): number =>
+  Math.max(1, Math.min(10, Math.round(value)));
+
+const hasUsableRedditSignal = (signal: RedditSentimentResponse): boolean =>
+  signal.has_signal ||
+  Boolean(signal.summary_paragraph?.trim()) ||
+  signal.top_complaints.length > 0 ||
+  signal.matched_posts >= 2;
+
+const hasUsableYouTubeSignal = (signal: SummarizedYouTubeReviewResponse): boolean =>
+  signal.has_signal &&
+  Boolean(signal.reviewer_consensus?.trim()) &&
+  Boolean(signal.specific_flaw?.trim());
+
+export const computeBlendedSentimentScore = (
+  reddit: RedditSentimentResponse | null,
+  youtube: SummarizedYouTubeReviewResponse | null,
+): number | null => {
+  const redditScore =
+    reddit && hasUsableRedditSignal(reddit)
+      ? clampSentimentScore(reddit.sentiment_score)
+      : null;
+  const youtubeScore =
+    youtube && hasUsableYouTubeSignal(youtube)
+      ? clampSentimentScore(youtube.reviewer_sentiment_score ?? 6)
+      : null;
+
+  if (youtubeScore !== null && redditScore !== null) {
+    // 75% YouTube / 25% Reddit — must stay in sync with the UI blend.
+    return clampSentimentScore(youtubeScore * 0.75 + redditScore * 0.25);
+  }
+
+  return youtubeScore ?? redditScore;
+};
+
+/* ------------------------------------------------------------------ */
+/* Session state (one instance per HTTP request)                        */
+/* ------------------------------------------------------------------ */
+
+export type AgentSession = {
+  /** Every product seen this request (plus products carried in from the client). */
+  productsByAsin: Map<string, AmazonScrapeResult>;
+  /** Most recent search result set, in ranked order. */
+  lastSearch: AmazonScrapeResult[];
+  lastKeywords: string | null;
+};
+
+export const createAgentSession = (knownProducts: AmazonScrapeResult[]): AgentSession => {
+  const productsByAsin = new Map<string, AmazonScrapeResult>();
+
+  for (const product of knownProducts) {
+    productsByAsin.set(product.asin.toUpperCase(), product);
+  }
+
+  return {
+    productsByAsin,
+    lastSearch: knownProducts.slice(),
+    lastKeywords: null,
+  };
+};
+
+/* ------------------------------------------------------------------ */
+/* Compaction helpers                                                   */
+/* ------------------------------------------------------------------ */
+
+const compactSpecs = (specs: Record<string, unknown> | null | undefined) => {
+  if (!specs || typeof specs !== "object") {
+    return undefined;
+  }
+
+  const compact: Record<string, string | number | boolean> = {};
+
+  for (const [key, value] of Object.entries(specs)) {
+    if (value === null || value === undefined) continue;
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (trimmed) compact[key] = trimmed.slice(0, 60);
+      continue;
+    }
+    if (typeof value === "number" || typeof value === "boolean") {
+      compact[key] = value;
+    }
+  }
+
+  return Object.keys(compact).length > 0 ? compact : undefined;
+};
+
+const toModelProduct = (product: AmazonScrapeResult) => ({
+  asin: product.asin,
+  title: product.title.slice(0, MAX_TITLE_CHARS),
+  price: product.price,
+  specs: compactSpecs(product.specs),
+});
+
+/* ------------------------------------------------------------------ */
+/* Scraper calls                                                        */
+/* ------------------------------------------------------------------ */
+
+const fetchProducts = async (
+  keywords: string,
+  limit: number,
+  signal: AbortSignal,
+): Promise<AmazonScrapeResult[]> => {
+  const params = new URLSearchParams({ keywords, limit: String(limit) });
+  const response = await fetch(`${scraperBase()}/scrape?${params.toString()}`, {
+    cache: "no-store",
+    signal,
+  });
+  const payload = await safeParseJson(response);
+
+  if (!response.ok) {
+    throw new Error(readErrorMessage(payload, "Scraper API request failed."));
+  }
+
+  if (!isScrapeApiResponse(payload)) {
+    throw new Error("Scraper API returned an invalid response.");
+  }
+
+  return payload.data;
+};
+
+const fetchRedditSentiment = async (
+  modelName: string,
+  signal: AbortSignal,
+): Promise<RedditSentimentResponse> => {
+  const params = new URLSearchParams({ model_name: modelName });
+  const response = await fetch(
+    `${scraperBase()}/api/verify-sentiment?${params.toString()}`,
+    { cache: "no-store", signal },
+  );
+  const payload = await safeParseJson(response);
+
+  if (!response.ok) {
+    throw new Error(readErrorMessage(payload, "Failed to verify Reddit sentiment."));
+  }
+
+  if (!isRedditSentimentResponse(payload)) {
+    throw new Error("Reddit sentiment API returned an invalid response.");
+  }
+
+  return payload;
+};
+
+/* ------------------------------------------------------------------ */
+/* Product matching for review lookups                                  */
+/* ------------------------------------------------------------------ */
+
+const tokenize = (value: string): string[] =>
+  value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter((token) => token.length > 1);
+
+const matchSessionProduct = (
+  session: AgentSession,
+  modelName: string,
+): AmazonScrapeResult | null => {
+  const direct = session.productsByAsin.get(modelName.trim().toUpperCase());
+  if (direct) {
+    return direct;
+  }
+
+  const queryTokens = new Set(tokenize(modelName));
+  if (queryTokens.size === 0) {
+    return null;
+  }
+
+  let best: { product: AmazonScrapeResult; score: number } | null = null;
+
+  for (const product of session.productsByAsin.values()) {
+    const titleTokens = new Set(tokenize(product.title));
+    let overlap = 0;
+    for (const token of queryTokens) {
+      if (titleTokens.has(token)) overlap += 1;
+    }
+
+    if (overlap > 0 && (!best || overlap > best.score)) {
+      best = { product, score: overlap };
+    }
+  }
+
+  return best && best.score >= 2 ? best.product : null;
+};
+
+/* ------------------------------------------------------------------ */
+/* Deterministic keyword relaxation for refine_search                   */
+/* ------------------------------------------------------------------ */
+
+const relaxKeywords = (previous: string): string => {
+  const withoutBudget = previous
+    .replace(/\b(?:under|below|less than|around|about|up to)\s*\$?\d[\d,.]*\b/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const tokens = (withoutBudget || previous).split(/\s+/).filter(Boolean);
+  const relaxed = tokens.length > 4 ? tokens.slice(0, tokens.length - 1) : tokens;
+
+  return relaxed.join(" ").trim() || previous.trim();
+};
+
+/* ------------------------------------------------------------------ */
+/* Tool definitions                                                     */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Client-facing progress events. These are written to the UI message stream as
+ * custom `data-*` parts so the browser gets full-fidelity records (and live step
+ * labels) without spending model tokens on them.
+ */
+export type AgentEvent =
+  | { kind: "activity"; phase: AgentActivityPhase; label: string }
+  | { kind: "products"; keywords: string; products: AmazonScrapeResult[] }
+  | {
+      kind: "review";
+      asin: string | null;
+      title: string;
+      reddit: RedditSentimentResponse | null;
+      youtube: SummarizedYouTubeReviewResponse | null;
+    };
+
+export type AgentActivityPhase =
+  | "thinking"
+  | "keywords"
+  | "scraping"
+  | "reviews"
+  | "consulting";
+
+export type AgentEmitter = (event: AgentEvent) => void;
+
+type ToolDeps = {
+  session: AgentSession;
+  cache: ToolResultCache;
+  budget: UsageBudget;
+  emit: AgentEmitter;
+};
+
+const budgetGuard = (budget: UsageBudget) =>
+  budget.isExceeded()
+    ? toolError(
+        "budget_exceeded",
+        "This request has exhausted its token budget.",
+        "Stop calling tools and answer now with the information you already gathered.",
+      )
+    : null;
+
+export const createAgentTools = ({ session, cache, budget, emit }: ToolDeps) => {
+  const runSearch = async (rawKeywords: string, rawLimit: number | undefined) => {
+    const keywords = rawKeywords.trim();
+    const limit = clampSearchLimit(rawLimit, DEFAULT_SCRAPE_LIMIT);
+    const cacheKey = cache.key("search_products", { keywords, limit });
+
+    if (cache.has(cacheKey)) {
+      return cache.get(cacheKey);
+    }
+
+    emit({
+      kind: "activity",
+      phase: "scraping",
+      label: `Searching Amazon for "${keywords}"`,
+    });
+
+    const outcome = await runWithTimeout(
+      "Amazon product search",
+      SEARCH_TIMEOUT_MS,
+      (signal) => fetchProducts(keywords, limit, signal),
+    );
+
+    if (isToolErrorResult(outcome)) {
+      cache.set(cacheKey, outcome);
+      emit({
+        kind: "activity",
+        phase: "consulting",
+        label: outcome.error.message,
+      });
+      return outcome;
+    }
+
+    for (const product of outcome) {
+      session.productsByAsin.set(product.asin.toUpperCase(), product);
+    }
+    session.lastSearch = outcome;
+    session.lastKeywords = keywords;
+
+    emit({ kind: "products", keywords, products: outcome });
+    emit({
+      kind: "activity",
+      phase: "consulting",
+      label: `Found ${outcome.length} product${outcome.length === 1 ? "" : "s"}`,
+    });
+
+    const result =
+      outcome.length === 0
+        ? {
+            ok: true as const,
+            keywords,
+            total_found: 0,
+            products: [],
+            note: "No products matched. Try refine_search with broader or different keywords.",
+          }
+        : {
+            ok: true as const,
+            keywords,
+            total_found: outcome.length,
+            products: outcome.slice(0, MAX_PRODUCTS_TO_MODEL).map(toModelProduct),
+          };
+
+    cache.set(cacheKey, result);
+    return result;
+  };
+
+  return {
+    search_products: tool({
+      description:
+        "Search Amazon.ca for products via the scraper service. Call this once you know what the user wants and at least one constraint (budget or a key spec). Returns a ranked, deduped candidate list.",
+      inputSchema: jsonSchema<{ keywords: string; limit?: number }>({
+        type: "object",
+        properties: {
+          keywords: {
+            type: "string",
+            description:
+              "Focused Amazon search string, roughly 4-10 terms. Strip conversational filler. Keep constraints such as 'RTX 5080', 'OLED', '32GB', '16 inch', and budget phrased as 'under $2000'.",
+          },
+          limit: {
+            type: "number",
+            description: "Number of listings to scrape. Defaults to 48.",
+          },
+        },
+        required: ["keywords"],
+        additionalProperties: false,
+      }),
+      execute: async (input: unknown) => {
+        const guard = budgetGuard(budget);
+        if (guard) return guard;
+
+        if (!isSearchProductsInput(input)) {
+          return toolError(
+            "invalid_input",
+            "search_products requires { keywords: string, limit?: number }.",
+          );
+        }
+
+        return runSearch(input.keywords, input.limit);
+      },
+    }),
+
+    refine_search: tool({
+      description:
+        "Re-run the product search with better keywords when the previous search returned nothing useful, too few results, or off-target products. Prefer this over calling search_products again with near-identical keywords.",
+      inputSchema: jsonSchema<{
+        previous_keywords: string;
+        reason: string;
+        new_keywords?: string;
+      }>({
+        type: "object",
+        properties: {
+          previous_keywords: {
+            type: "string",
+            description: "The keyword string that produced weak results.",
+          },
+          reason: {
+            type: "string",
+            description: "Short explanation of why the previous results were weak.",
+          },
+          new_keywords: {
+            type: "string",
+            description:
+              "The improved keyword string to try. If omitted, the server relaxes the previous keywords automatically.",
+          },
+        },
+        required: ["previous_keywords", "reason"],
+        additionalProperties: false,
+      }),
+      execute: async (input: unknown) => {
+        const guard = budgetGuard(budget);
+        if (guard) return guard;
+
+        if (!isRefineSearchInput(input)) {
+          return toolError(
+            "invalid_input",
+            "refine_search requires { previous_keywords: string, reason: string, new_keywords?: string }.",
+          );
+        }
+
+        const nextKeywords =
+          input.new_keywords?.trim() || relaxKeywords(input.previous_keywords);
+
+        emit({
+          kind: "activity",
+          phase: "keywords",
+          label: `Refining search: ${nextKeywords}`,
+        });
+
+        const result = await runSearch(nextKeywords, undefined);
+
+        return {
+          refined_from: input.previous_keywords.trim(),
+          refined_reason: input.reason.trim(),
+          refined_to: nextKeywords,
+          result,
+        };
+      },
+    }),
+
+    get_review_signals: tool({
+      description:
+        "Fetch real-world review signal for one specific product: Reddit owner sentiment plus a summarized YouTube reviewer verdict, combined into a blended sentiment score (75% YouTube / 25% Reddit). Call this for your top picks only. Never call it more than three times per turn.",
+      inputSchema: jsonSchema<{ model_name: string }>({
+        type: "object",
+        properties: {
+          model_name: {
+            type: "string",
+            description:
+              "The product model name, e.g. 'Lenovo Legion Pro 7i'. Use the listing title; the server strips spec noise automatically.",
+          },
+        },
+        required: ["model_name"],
+        additionalProperties: false,
+      }),
+      execute: async (input: unknown) => {
+        const guard = budgetGuard(budget);
+        if (guard) return guard;
+
+        if (!isGetReviewSignalsInput(input)) {
+          return toolError(
+            "invalid_input",
+            "get_review_signals requires { model_name: string }.",
+          );
+        }
+
+        const rawModelName = input.model_name.trim();
+        const cacheKey = cache.key("get_review_signals", { model_name: rawModelName });
+
+        if (cache.has(cacheKey)) {
+          return cache.get(cacheKey);
+        }
+
+        const matchedProduct = matchSessionProduct(session, rawModelName);
+        const sanitized = sanitizeModelName(matchedProduct?.title ?? rawModelName);
+
+        emit({
+          kind: "activity",
+          phase: "reviews",
+          label: `Checking Reddit + YouTube reviews for ${sanitized}`,
+        });
+
+        const [redditOutcome, youtubeOutcome] = await Promise.all([
+          runWithTimeout("Reddit sentiment lookup", REVIEW_TIMEOUT_MS, (signal) =>
+            fetchRedditSentiment(sanitized, signal),
+          ),
+          runWithTimeout("YouTube review lookup", REVIEW_TIMEOUT_MS, async (signal) => {
+            const outcome = await getYouTubeReviewSummary(sanitized, { signal });
+            if (!outcome.ok) {
+              throw new Error(outcome.error);
+            }
+            return outcome.data;
+          }),
+        ]);
+
+        const reddit = isToolErrorResult(redditOutcome) ? null : redditOutcome;
+        const youtube = isToolErrorResult(youtubeOutcome) ? null : youtubeOutcome;
+
+        const blended = computeBlendedSentimentScore(reddit, youtube);
+
+        // Structured "no signal" response — never an error.
+        const result = {
+          ok: true as const,
+          model_name: sanitized,
+          matched_product: matchedProduct
+            ? { asin: matchedProduct.asin, title: matchedProduct.title }
+            : null,
+          has_signal: blended !== null,
+          blended_sentiment_score: blended,
+          blend_weighting: "75% YouTube / 25% Reddit",
+          reddit: reddit
+            ? {
+                has_signal: reddit.has_signal,
+                sentiment_score: reddit.sentiment_score,
+                community_verdict: reddit.community_verdict,
+                top_complaints: reddit.top_complaints.slice(0, 3),
+                matched_posts: reddit.matched_posts,
+                summary_paragraph: reddit.summary_paragraph ?? null,
+                top_post_url: reddit.top_post_url ?? null,
+              }
+            : null,
+          reddit_error: isToolErrorResult(redditOutcome) ? redditOutcome.error : null,
+          youtube: youtube
+            ? {
+                has_signal: youtube.has_signal,
+                reviewer_consensus: youtube.reviewer_consensus ?? null,
+                specific_flaw: youtube.specific_flaw ?? null,
+                reviewer_sentiment_score: youtube.reviewer_sentiment_score ?? null,
+                video_title: youtube.video_title ?? null,
+                video_url: youtube.video_url ?? null,
+                channel_name: youtube.channel_name ?? null,
+              }
+            : null,
+          youtube_error: isToolErrorResult(youtubeOutcome)
+            ? youtubeOutcome.error
+            : null,
+        };
+
+        cache.set(cacheKey, result);
+
+        emit({
+          kind: "review",
+          asin: matchedProduct?.asin ?? null,
+          title: matchedProduct?.title ?? sanitized,
+          reddit,
+          youtube,
+        });
+
+        return result;
+      },
+    }),
+
+    compare_products: tool({
+      description:
+        "Retrieve the full stored records (title, price, structured specs, match flags) for specific ASINs already seen this session, so you can do a detailed head-to-head comparison.",
+      inputSchema: jsonSchema<{ asins: string[]; criteria?: string }>({
+        type: "object",
+        properties: {
+          asins: {
+            type: "array",
+            items: { type: "string" },
+            description: "The ASINs to compare. 2-4 works best.",
+          },
+          criteria: {
+            type: "string",
+            description:
+              "What matters most for this comparison, e.g. 'gaming performance and thermals'.",
+          },
+        },
+        required: ["asins"],
+        additionalProperties: false,
+      }),
+      execute: async (input: unknown) => {
+        const guard = budgetGuard(budget);
+        if (guard) return guard;
+
+        if (!isCompareProductsInput(input)) {
+          return toolError(
+            "invalid_input",
+            "compare_products requires { asins: string[], criteria?: string }.",
+          );
+        }
+
+        emit({
+          kind: "activity",
+          phase: "consulting",
+          label: `Comparing ${input.asins.length} product${input.asins.length === 1 ? "" : "s"}`,
+        });
+
+        const found: AmazonScrapeResult[] = [];
+        const missing: string[] = [];
+
+        for (const rawAsin of input.asins.slice(0, 6)) {
+          const product = session.productsByAsin.get(rawAsin.trim().toUpperCase());
+          if (product) {
+            found.push(product);
+          } else {
+            missing.push(rawAsin);
+          }
+        }
+
+        if (found.length === 0) {
+          return toolError(
+            "no_data",
+            "None of those ASINs are in this session.",
+            "Run search_products first, then compare ASINs from its results.",
+          );
+        }
+
+        return {
+          ok: true as const,
+          criteria: input.criteria?.trim() || null,
+          missing_asins: missing,
+          products: found.map((product) => ({
+            asin: product.asin,
+            title: product.title,
+            price: product.price,
+            specs: compactSpecs(product.specs) ?? null,
+            match_flags: product.match_flags ?? null,
+            fallback_level: product.fallback_level ?? null,
+          })),
+        };
+      },
+    }),
+  };
+};
+
+export type AgentTools = ReturnType<typeof createAgentTools>;
