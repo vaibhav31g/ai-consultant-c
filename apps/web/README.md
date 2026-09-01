@@ -1,6 +1,8 @@
 # Web App
 
-Next.js frontend for the AI laptop shopping consultant.
+Next.js 16 (App Router) frontend **and** the entire LLM layer of the project.
+Every model call in the system lives here; the Python service never talks to a
+model.
 
 ## Development
 
@@ -8,30 +10,26 @@ From the repository root:
 
 ```bash
 npm install
-npm run dev
+npm run dev          # web (:3000) + scraper (:8000)
+npm run dev:web      # web only — product search will fail without the scraper
 ```
 
-This starts the web app and scraper together. The app runs at [http://localhost:3000](http://localhost:3000).
-
-To run only the web app:
-
-```bash
-npm run dev:web
-```
-
-## Setup
-
-On first run, `npm run dev` automatically:
-
-- Creates `apps/web/.env.local` from `.env.example` if missing
-- Sets up the Python scraper environment
-
-Add your Google AI API key to `apps/web/.env.local`:
+First run copies `.env.example` → `.env.local`. Add your key:
 
 ```bash
 GOOGLE_GENERATIVE_AI_API_KEY=your-key-here
-NEXT_PUBLIC_SCRAPER_API_BASE_URL=http://localhost:8000
+SCRAPER_API_BASE_URL=http://localhost:8000
 ```
+
+`SCRAPER_API_BASE_URL` is **not** `NEXT_PUBLIC_`: the browser never calls the
+scraper directly, only server-side route handlers do, so the URL and the
+optional shared secret must not be inlined into the client bundle. The old
+`NEXT_PUBLIC_SCRAPER_API_BASE_URL` is still read as a fallback so an existing
+`.env.local` keeps working.
+
+See the root [README](../../README.md#environment-variables) for the full
+variable table, including the optional `SCRAPER_API_TOKEN` shared secret and
+`ENABLE_AGENT_TRACE`.
 
 ## Production build
 
@@ -40,11 +38,57 @@ npm run build
 npm run start
 ```
 
-## API routes
+The build does **not** require `GOOGLE_GENERATIVE_AI_API_KEY` — the routes read
+it per request, not at module scope — which is why CI builds without a secret.
 
-| Route | Purpose |
-|-------|---------|
-| `/api/agent` | Streaming tool-calling agent loop (search, refine, reviews, compare) |
-| `/api/youtube-review` | YouTube review verification |
+## Routes
 
-Product search and review features require the scraper service. It starts automatically with `npm run dev`. See [services/scraper/README.md](../../services/scraper/README.md).
+| Route | Method | Purpose |
+|---|---|---|
+| `/api/agent` | POST | The whole conversation. A streaming tool-calling loop; this is the only route the UI calls. |
+| `/api/youtube-review` | GET | Thin wrapper over `youtube-review/service.ts`. The agent imports that service in-process rather than making an internal HTTP hop; the route exists for direct testing. |
+| `/api/extract-specs` | POST | AI spec interpretation, exposed for testing. Called in-process by the agent. |
+| `/api/rerank` | POST | AI relevance ordering, exposed for testing. Called in-process by the agent. |
+| `/api/debug/trace` | GET | Read-only agent execution trace. Dev-only unless `ENABLE_AGENT_TRACE` is set. |
+
+`POST /api/agent` takes `{ messages, knownProducts? }` and returns a UI message
+stream. There is no `systemState` on the wire any more — requirements are
+derived server-side from the transcript.
+
+## Layout
+
+```
+app/
+├── page.tsx                    chat UI, product cards, stream parsing
+└── api/
+    ├── agent/
+    │   ├── route.ts            streaming endpoint + step control
+    │   ├── tools.ts            tool definitions, session state, scraper calls
+    │   ├── guardrails.ts       step cap, token budget, timeouts, dedupe cache
+    │   ├── prompt.ts           system prompt and context blocks
+    │   ├── requirements.ts     open-ended constraints, hard/soft routing
+    │   ├── trace.ts            bounded in-memory request traces
+    │   └── types.ts            wire types + hand-written isX guards
+    ├── extract-specs/service.ts
+    ├── rerank/service.ts
+    ├── youtube-review/service.ts
+    ├── scraper-client.ts       base URL + shared-secret header
+    └── debug/trace/route.ts
+```
+
+## Conventions
+
+- **No schema library.** Request bodies and model output are validated with
+  hand-written `isX` type guards. Do not introduce zod.
+- **No new dependencies** without a good reason; the guardrails, the rate
+  limiter and the trace buffer are all deliberately hand-rolled.
+- Tool results are **returned, never thrown**: a failing tool produces
+  `{ ok: false, error: { code, message, hint } }` that the model can read.
+
+There are no automated tests in this workspace. CI runs `npm run lint`,
+`tsc --noEmit`, and `npm run build`.
+
+## How a turn works
+
+See [`docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md) for the full lifecycle,
+the tool surface, and each guardrail.

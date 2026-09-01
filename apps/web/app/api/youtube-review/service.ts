@@ -1,6 +1,8 @@
 import { google } from "@ai-sdk/google";
 import { generateText } from "ai";
 
+import { scraperHeaders, scraperUrl } from "../scraper-client";
+
 type BackendYouTubeTranscriptResponse = {
   has_signal: boolean;
   matched_model?: string | null;
@@ -29,9 +31,6 @@ type ReviewSummaryFields = {
   specific_flaw: string | null;
   reviewer_sentiment_score: number | null;
 };
-
-const SCRAPER_API_BASE_URL =
-  process.env.NEXT_PUBLIC_SCRAPER_API_BASE_URL ?? "http://localhost:8000";
 
 const isNullableString = (value: unknown): value is string | null =>
   value === null || typeof value === "string";
@@ -326,11 +325,10 @@ export const getYouTubeReviewSummary = async (
     return { ok: false, status: 400, error: "Missing model_name query parameter." };
   }
 
-  const base = SCRAPER_API_BASE_URL.replace(/\/+$/, "");
   const params = new URLSearchParams({ model_name: modelName });
   const backendResponse = await fetch(
-    `${base}/api/verify-youtube?${params.toString()}`,
-    { cache: "no-store", signal: options.signal },
+    scraperUrl("/api/verify-youtube", params),
+    { cache: "no-store", headers: scraperHeaders(), signal: options.signal },
   );
   const backendPayload = await safeParseJson(backendResponse);
 

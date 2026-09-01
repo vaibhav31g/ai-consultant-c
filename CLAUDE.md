@@ -23,6 +23,7 @@ npm run dev          # setup + web (:3000) and scraper (:8000) together via conc
 - `npm run dev:web` / `npm run dev:scraper` — start one service only (both go through `scripts/run-*.mjs`, which use the venv Python directly — do not activate the venv yourself).
 - `npm run build` / `npm run start` / `npm run lint` — web workspace only.
 - `npm run test` — scraper unit tests (`unittest discover` in `services/scraper/tests`). There are no web tests.
+- CI (`.github/workflows/ci.yml`) does **not** call `npm run test` — that would rebuild the venv. It pip-installs and runs `unittest discover` directly, mirroring `scripts/test-scraper.mjs`.
 
 Single test file / case (venv Python, cwd must be `services/scraper`):
 
@@ -40,8 +41,16 @@ Docker: `docker compose up --build` (web depends on the scraper's `/health` chec
 
 `apps/web/.env.local` (gitignored, generated from `.env.example`):
 
-- `GOOGLE_GENERATIVE_AI_API_KEY` — required for every API route; routes fail without it.
-- `NEXT_PUBLIC_SCRAPER_API_BASE_URL` — defaults to `http://localhost:8000`. It is `NEXT_PUBLIC_` because the browser calls `/scrape` and `/api/verify-sentiment` directly.
+- `GOOGLE_GENERATIVE_AI_API_KEY` — required for every API route at request time. The production build does **not** need it (routes read it per request, not at module scope), which is why CI builds without a secret.
+- `SCRAPER_API_BASE_URL` — defaults to `http://localhost:8000`. Deliberately **not** `NEXT_PUBLIC_`: since the agent rewrite the browser never calls the scraper, only server-side routes do. `NEXT_PUBLIC_SCRAPER_API_BASE_URL` is still read as a fallback. Both the base URL and the optional token are read through `app/api/scraper-client.ts` — use it rather than reading `process.env` in a new call site.
+- `SCRAPER_API_TOKEN` — optional shared secret; when set, `scraperHeaders()` sends `X-Scraper-Token` and the scraper requires it. Unset on either side = open.
+- `ENABLE_AGENT_TRACE` — exposes `GET /api/debug/trace` in production. Always available in development.
+
+Scraper-side (all opt-in, see `services/scraper/security.py`): `SCRAPER_API_TOKEN`, `SCRAPER_RATE_LIMIT_REQUESTS` (120), `SCRAPER_RATE_LIMIT_WINDOW_SECONDS` (60), `SCRAPER_ALLOWED_ORIGINS`, `SCRAPER_TRUST_FORWARDED_FOR`. The rate limit is checked before the token so the secret cannot be brute-forced for free; `/health` is exempt from both. The guard middleware is registered **before** `CORSMiddleware` is added so CORS stays outermost.
+
+## Observability
+
+`app/api/agent/trace.ts` — bounded ring buffer (50 requests) of tool calls with durations/outcomes, step count, token usage + estimated cost, and AI-layer degradation. Read at `GET /api/debug/trace` (`?format=text` for the human view). The buffer lives on `globalThis` **on purpose**: Next bundles route handlers separately, so a module-level buffer gives `/api/agent` and `/api/debug/trace` different instances. Cost is an estimate from hardcoded published prices, not billing data.
 
 ## Request flow
 

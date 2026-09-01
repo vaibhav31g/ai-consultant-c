@@ -13,10 +13,13 @@ from urllib.parse import quote_plus
 
 import httpx
 from bs4 import BeautifulSoup
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from scrapling.fetchers import StealthyFetcher
+
+import security
 from scrapers.reddit import reddit_router
 from scrapers.youtube import youtube_router
 
@@ -257,9 +260,77 @@ class ScrapeResponse(BaseModel):
 
 app = FastAPI(title="Amazon Scraper API", version="2.0.0")
 
+_rate_limit_requests, _rate_limit_window = security.read_rate_limit_settings()
+_rate_limiter = security.SlidingWindowRateLimiter(
+    max_requests=_rate_limit_requests,
+    window_seconds=_rate_limit_window,
+)
+_trust_forwarded_for = security.read_trust_forwarded_for()
+
+
+@app.middleware("http")
+async def guard_requests(request: Request, call_next):
+    """Shared-secret check + per-IP rate limit.
+
+    Registered BEFORE the CORS middleware is added so CORS stays the outermost
+    layer — otherwise a 401/429 from here would come back without CORS headers
+    and a browser would report it as a network error instead of a 401.
+
+    Preflight requests skip both checks: a browser cannot attach the custom
+    token header to an OPTIONS probe, and rejecting it would break CORS itself.
+    """
+
+    if request.method == "OPTIONS" or security.is_rate_limit_exempt(request.url.path):
+        return await call_next(request)
+
+    # Rate limit BEFORE the token check, so a rejected request still consumes
+    # the bucket and the shared secret cannot be brute-forced for free.
+    decision = _rate_limiter.check(
+        security.client_key(
+            request.client.host if request.client else None,
+            request.headers.get("x-forwarded-for"),
+            trust_forwarded=_trust_forwarded_for,
+        )
+    )
+
+    if not decision.allowed:
+        return JSONResponse(
+            status_code=429,
+            content={
+                "detail": (
+                    f"Rate limit exceeded: {decision.limit} requests per "
+                    f"{int(decision.window_seconds)}s."
+                )
+            },
+            headers={
+                "Retry-After": str(max(1, int(decision.retry_after) + 1)),
+                "X-RateLimit-Limit": str(decision.limit),
+                "X-RateLimit-Remaining": "0",
+            },
+        )
+
+    expected_token = security.read_expected_token()
+    if expected_token is not None:
+        provided = request.headers.get(security.TOKEN_HEADER)
+        if not security.is_authorized(expected_token, provided):
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Missing or invalid scraper API token."},
+                headers={
+                    "X-RateLimit-Limit": str(decision.limit),
+                    "X-RateLimit-Remaining": str(decision.remaining),
+                },
+            )
+
+    response = await call_next(request)
+    response.headers["X-RateLimit-Limit"] = str(decision.limit)
+    response.headers["X-RateLimit-Remaining"] = str(decision.remaining)
+    return response
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_origins=list(security.read_allowed_origins()),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

@@ -4,6 +4,16 @@ services:
       context: ./services/scraper
     ports:
       - "8000:8000"
+    environment:
+      # Optional shared secret. Unset (the default) leaves the scraper open, so
+      # a fresh `docker compose up` works with no configuration. Set it here AND
+      # as SCRAPER_API_TOKEN in apps/web/.env.local to require the header.
+      SCRAPER_API_TOKEN: ${SCRAPER_API_TOKEN:-}
+      # Browsers never call this service directly; CORS only matters if you
+      # point a browser at it yourself.
+      SCRAPER_ALLOWED_ORIGINS: ${SCRAPER_ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      SCRAPER_RATE_LIMIT_REQUESTS: ${SCRAPER_RATE_LIMIT_REQUESTS:-120}
+      SCRAPER_RATE_LIMIT_WINDOW_SECONDS: ${SCRAPER_RATE_LIMIT_WINDOW_SECONDS:-60}
     restart: unless-stopped
     healthcheck:
       test:
@@ -25,7 +35,7 @@ services:
     env_file:
       - ./apps/web/.env.local
     environment:
-      NEXT_PUBLIC_SCRAPER_API_BASE_URL: http://scraper:8000
+      SCRAPER_API_BASE_URL: http://scraper:8000
     depends_on:
       scraper:
         condition: service_healthy

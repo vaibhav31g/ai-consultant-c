@@ -32,6 +32,9 @@ yarn-error.log*
 
 # env files (can opt-in for committing if needed)
 .env*
+# ...except the template. `scripts/setup.mjs` copies it to .env.local on first
+# run, so a fresh clone has nothing to copy from if this stays ignored.
+!.env.example
 
 # vercel
 .vercel

@@ -2,6 +2,7 @@ import { jsonSchema, tool } from "ai";
 
 import { enrichSpecsWithAI, type EnrichedSpecs } from "../extract-specs/service";
 import { rerankProducts, type RerankCandidate } from "../rerank/service";
+import { scraperHeaders, scraperUrl } from "../scraper-client";
 import { getYouTubeReviewSummary } from "../youtube-review/service";
 import type { SummarizedYouTubeReviewResponse } from "../youtube-review/service";
 import {
@@ -23,6 +24,7 @@ import {
   buildRerankIntent,
   type RequirementsHandle,
 } from "./requirements";
+import type { TraceRecorder } from "./trace";
 import {
   isRedditSentimentResponse,
   isScrapeApiResponse,
@@ -32,15 +34,10 @@ import {
   type RedditSentimentResponse,
 } from "./types";
 
-const SCRAPER_API_BASE_URL =
-  process.env.NEXT_PUBLIC_SCRAPER_API_BASE_URL ?? "http://localhost:8000";
-
 const DEFAULT_SCRAPE_LIMIT = 48;
 /** How many products we hand back to the model per search (token control). */
 const MAX_PRODUCTS_TO_MODEL = 20;
 const MAX_TITLE_CHARS = 120;
-
-const scraperBase = () => SCRAPER_API_BASE_URL.replace(/\/+$/, "");
 
 /* ------------------------------------------------------------------ */
 /* Model-name sanitization (ported from the previous client pipeline)   */
@@ -202,8 +199,9 @@ const fetchProducts = async (
   signal: AbortSignal,
 ): Promise<AmazonScrapeResult[]> => {
   const params = new URLSearchParams({ keywords, limit: String(limit) });
-  const response = await fetch(`${scraperBase()}/scrape?${params.toString()}`, {
+  const response = await fetch(scraperUrl("/scrape", params), {
     cache: "no-store",
+    headers: scraperHeaders(),
     signal,
   });
   const payload = await safeParseJson(response);
@@ -224,10 +222,11 @@ const fetchRedditSentiment = async (
   signal: AbortSignal,
 ): Promise<RedditSentimentResponse> => {
   const params = new URLSearchParams({ model_name: modelName });
-  const response = await fetch(
-    `${scraperBase()}/api/verify-sentiment?${params.toString()}`,
-    { cache: "no-store", signal },
-  );
+  const response = await fetch(scraperUrl("/api/verify-sentiment", params), {
+    cache: "no-store",
+    headers: scraperHeaders(),
+    signal,
+  });
   const payload = await safeParseJson(response);
 
   if (!response.ok) {
@@ -342,16 +341,107 @@ type ToolDeps = {
   cache: ToolResultCache;
   budget: UsageBudget;
   emit: AgentEmitter;
+  /** Per-request observability sink. See `trace.ts`. */
+  trace: TraceRecorder;
 };
 
-const budgetGuard = (budget: UsageBudget) =>
-  budget.isExceeded()
-    ? toolError(
-        "budget_exceeded",
-        "This request has exhausted its token budget.",
-        "Stop calling tools and answer now with the information you already gathered.",
-      )
-    : null;
+const budgetGuard = (budget: UsageBudget, trace: TraceRecorder) => {
+  if (!budget.isExceeded()) {
+    return null;
+  }
+
+  trace.markBudgetExceeded();
+
+  return toolError(
+    "budget_exceeded",
+    "This request has exhausted its token budget.",
+    "Stop calling tools and answer now with the information you already gathered.",
+  );
+};
+
+/* ------------------------------------------------------------------ */
+/* Tracing helpers                                                      */
+/* ------------------------------------------------------------------ */
+
+const MAX_TRACED_ARG_CHARS = 80;
+
+/** Compact, loggable view of the arguments the model supplied. */
+const traceArgs = (input: unknown): Record<string, string | number> => {
+  if (!input || typeof input !== "object") {
+    return {};
+  }
+
+  const args: Record<string, string | number> = {};
+
+  for (const [key, value] of Object.entries(input as Record<string, unknown>)) {
+    if (typeof value === "number" && Number.isFinite(value)) {
+      args[key] = value;
+    } else if (typeof value === "string") {
+      args[key] = value.slice(0, MAX_TRACED_ARG_CHARS);
+    } else if (Array.isArray(value)) {
+      args[key] = value
+        .filter((item): item is string => typeof item === "string")
+        .join("|")
+        .slice(0, MAX_TRACED_ARG_CHARS);
+    }
+  }
+
+  return args;
+};
+
+/** Turn a tool result into the ok/error + one-line note the trace records. */
+const traceOutcome = (
+  result: unknown,
+): { ok: boolean; errorCode?: string; errorMessage?: string; note?: string } => {
+  if (isToolErrorResult(result)) {
+    return {
+      ok: false,
+      errorCode: result.error.code,
+      errorMessage: result.error.message,
+    };
+  }
+
+  if (!result || typeof result !== "object") {
+    return { ok: true };
+  }
+
+  const record = result as Record<string, unknown>;
+
+  // refine_search wraps the inner search result — describe that instead.
+  if ("result" in record) {
+    const inner = traceOutcome(record.result);
+    return {
+      ...inner,
+      note: [
+        typeof record.refined_to === "string" ? `→ "${record.refined_to}"` : null,
+        inner.note,
+      ]
+        .filter(Boolean)
+        .join(" "),
+    };
+  }
+
+  if (typeof record.total_found === "number") {
+    return { ok: true, note: `${record.total_found} products` };
+  }
+
+  if (typeof record.blended_sentiment_score === "number" || "has_signal" in record) {
+    const score = record.blended_sentiment_score;
+    return {
+      ok: true,
+      note:
+        typeof score === "number"
+          ? `blended score ${score}/10`
+          : "no review signal",
+    };
+  }
+
+  if (Array.isArray(record.products)) {
+    return { ok: true, note: `${record.products.length} products` };
+  }
+
+  return { ok: true };
+};
 
 /* ------------------------------------------------------------------ */
 /* AI interpretation layer (Phase 2 + 3)                                */
@@ -392,6 +482,7 @@ const applyAiJudgment = async (
   products: AmazonScrapeResult[],
   intent: string,
   emit: AgentEmitter,
+  trace: TraceRecorder,
 ): Promise<AmazonScrapeResult[]> => {
   if (products.length === 0) {
     return products;
@@ -420,6 +511,19 @@ const applyAiJudgment = async (
     enriched.map((entry) => [entry.asin.toUpperCase(), entry]),
   );
 
+  /*
+   * Degradation signal for the trace. `source` is "regex" only when the AI pass
+   * contributed nothing to that product, so zero non-regex entries while the
+   * scraper reported gaps means the extractor fell back. Inferred rather than
+   * instrumented, so it stays false when regex genuinely covered everything.
+   */
+  const hadSpecGaps = judged.some(
+    (product) => (product.missing_spec_fields ?? []).length > 0,
+  );
+  if (hadSpecGaps && !enriched.some((entry) => entry.source !== "regex")) {
+    trace.markDegraded("specExtraction");
+  }
+
   const withSpecs = judged.map((product) => {
     const match = enrichedByAsin.get(product.asin.toUpperCase());
     return match ? { ...product, ai_specs: toAiSpecs(match) } : product;
@@ -439,6 +543,15 @@ const applyAiJudgment = async (
   }));
 
   const ranked = await rerankProducts({ intent, candidates });
+
+  /*
+   * `fallbackRanking` is the only path that returns a null score for every
+   * entry, so this detects reranker degradation exactly (missing key, model
+   * error, timeout, or unusable output).
+   */
+  if (ranked.length > 1 && ranked.every((entry) => entry.score === null)) {
+    trace.markDegraded("rerank");
+  }
 
   const byAsin = new Map(
     withSpecs.map((product) => [product.asin.toUpperCase(), product]),
@@ -474,7 +587,42 @@ export const createAgentTools = ({
   cache,
   budget,
   emit,
+  trace,
 }: ToolDeps) => {
+  /**
+   * Wraps a tool body so every invocation lands in the request trace with its
+   * duration and outcome. Wrapping the whole body (rather than instrumenting
+   * each return path) means guard rejections and cache hits are recorded too.
+   */
+  const traced = async <T>(
+    toolName: string,
+    input: unknown,
+    run: () => Promise<T>,
+  ): Promise<T> => {
+    const startedAt = Date.now();
+
+    try {
+      const result = await run();
+      trace.tool({
+        tool: toolName,
+        args: traceArgs(input),
+        durationMs: Date.now() - startedAt,
+        ...traceOutcome(result),
+      });
+      return result;
+    } catch (error) {
+      trace.tool({
+        tool: toolName,
+        args: traceArgs(input),
+        durationMs: Date.now() - startedAt,
+        ok: false,
+        errorCode: "exception",
+        errorMessage: error instanceof Error ? error.message : String(error),
+      });
+      throw error;
+    }
+  };
+
   const runSearch = async (rawKeywords: string, rawLimit: number | undefined) => {
     /*
      * HARD constraints → the search itself. The scraper is the only place a
@@ -528,7 +676,7 @@ export const createAgentTools = ({
      * them, so ordering is the only place they can be honoured.
      */
     const intent = buildRerankIntent(resolved, rawUserText) || keywords;
-    const ranked = await applyAiJudgment(outcome, intent, emit);
+    const ranked = await applyAiJudgment(outcome, intent, emit, trace);
 
     for (const product of ranked) {
       session.productsByAsin.set(product.asin.toUpperCase(), product);
@@ -579,19 +727,20 @@ export const createAgentTools = ({
         required: ["keywords"],
         additionalProperties: false,
       }),
-      execute: async (input: unknown) => {
-        const guard = budgetGuard(budget);
-        if (guard) return guard;
+      execute: (input: unknown) =>
+        traced("search_products", input, async () => {
+          const guard = budgetGuard(budget, trace);
+          if (guard) return guard;
 
-        if (!isSearchProductsInput(input)) {
-          return toolError(
-            "invalid_input",
-            "search_products requires { keywords: string, limit?: number }.",
-          );
-        }
+          if (!isSearchProductsInput(input)) {
+            return toolError(
+              "invalid_input",
+              "search_products requires { keywords: string, limit?: number }.",
+            );
+          }
 
-        return runSearch(input.keywords, input.limit);
-      },
+          return runSearch(input.keywords, input.limit);
+        }),
     }),
 
     refine_search: tool({
@@ -621,35 +770,36 @@ export const createAgentTools = ({
         required: ["previous_keywords", "reason"],
         additionalProperties: false,
       }),
-      execute: async (input: unknown) => {
-        const guard = budgetGuard(budget);
-        if (guard) return guard;
+      execute: (input: unknown) =>
+        traced("refine_search", input, async () => {
+          const guard = budgetGuard(budget, trace);
+          if (guard) return guard;
 
-        if (!isRefineSearchInput(input)) {
-          return toolError(
-            "invalid_input",
-            "refine_search requires { previous_keywords: string, reason: string, new_keywords?: string }.",
-          );
-        }
+          if (!isRefineSearchInput(input)) {
+            return toolError(
+              "invalid_input",
+              "refine_search requires { previous_keywords: string, reason: string, new_keywords?: string }.",
+            );
+          }
 
-        const nextKeywords =
-          input.new_keywords?.trim() || relaxKeywords(input.previous_keywords);
+          const nextKeywords =
+            input.new_keywords?.trim() || relaxKeywords(input.previous_keywords);
 
-        emit({
-          kind: "activity",
-          phase: "keywords",
-          label: `Refining search: ${nextKeywords}`,
-        });
+          emit({
+            kind: "activity",
+            phase: "keywords",
+            label: `Refining search: ${nextKeywords}`,
+          });
 
-        const result = await runSearch(nextKeywords, undefined);
+          const result = await runSearch(nextKeywords, undefined);
 
-        return {
-          refined_from: input.previous_keywords.trim(),
-          refined_reason: input.reason.trim(),
-          refined_to: nextKeywords,
-          result,
-        };
-      },
+          return {
+            refined_from: input.previous_keywords.trim(),
+            refined_reason: input.reason.trim(),
+            refined_to: nextKeywords,
+            result,
+          };
+        }),
     }),
 
     get_review_signals: tool({
@@ -667,101 +817,102 @@ export const createAgentTools = ({
         required: ["model_name"],
         additionalProperties: false,
       }),
-      execute: async (input: unknown) => {
-        const guard = budgetGuard(budget);
-        if (guard) return guard;
+      execute: (input: unknown) =>
+        traced("get_review_signals", input, async () => {
+          const guard = budgetGuard(budget, trace);
+          if (guard) return guard;
 
-        if (!isGetReviewSignalsInput(input)) {
-          return toolError(
-            "invalid_input",
-            "get_review_signals requires { model_name: string }.",
-          );
-        }
+          if (!isGetReviewSignalsInput(input)) {
+            return toolError(
+              "invalid_input",
+              "get_review_signals requires { model_name: string }.",
+            );
+          }
 
-        const rawModelName = input.model_name.trim();
-        const cacheKey = cache.key("get_review_signals", { model_name: rawModelName });
+          const rawModelName = input.model_name.trim();
+          const cacheKey = cache.key("get_review_signals", { model_name: rawModelName });
 
-        if (cache.has(cacheKey)) {
-          return cache.get(cacheKey);
-        }
+          if (cache.has(cacheKey)) {
+            return cache.get(cacheKey);
+          }
 
-        const matchedProduct = matchSessionProduct(session, rawModelName);
-        const sanitized = sanitizeModelName(matchedProduct?.title ?? rawModelName);
+          const matchedProduct = matchSessionProduct(session, rawModelName);
+          const sanitized = sanitizeModelName(matchedProduct?.title ?? rawModelName);
 
-        emit({
-          kind: "activity",
-          phase: "reviews",
-          label: `Checking Reddit + YouTube reviews for ${sanitized}`,
-        });
+          emit({
+            kind: "activity",
+            phase: "reviews",
+            label: `Checking Reddit + YouTube reviews for ${sanitized}`,
+          });
 
-        const [redditOutcome, youtubeOutcome] = await Promise.all([
-          runWithTimeout("Reddit sentiment lookup", REVIEW_TIMEOUT_MS, (signal) =>
-            fetchRedditSentiment(sanitized, signal),
-          ),
-          runWithTimeout("YouTube review lookup", REVIEW_TIMEOUT_MS, async (signal) => {
-            const outcome = await getYouTubeReviewSummary(sanitized, { signal });
-            if (!outcome.ok) {
-              throw new Error(outcome.error);
-            }
-            return outcome.data;
-          }),
-        ]);
-
-        const reddit = isToolErrorResult(redditOutcome) ? null : redditOutcome;
-        const youtube = isToolErrorResult(youtubeOutcome) ? null : youtubeOutcome;
-
-        const blended = computeBlendedSentimentScore(reddit, youtube);
-
-        // Structured "no signal" response — never an error.
-        const result = {
-          ok: true as const,
-          model_name: sanitized,
-          matched_product: matchedProduct
-            ? { asin: matchedProduct.asin, title: matchedProduct.title }
-            : null,
-          has_signal: blended !== null,
-          blended_sentiment_score: blended,
-          blend_weighting: "75% YouTube / 25% Reddit",
-          reddit: reddit
-            ? {
-                has_signal: reddit.has_signal,
-                sentiment_score: reddit.sentiment_score,
-                community_verdict: reddit.community_verdict,
-                top_complaints: reddit.top_complaints.slice(0, 3),
-                matched_posts: reddit.matched_posts,
-                summary_paragraph: reddit.summary_paragraph ?? null,
-                top_post_url: reddit.top_post_url ?? null,
+          const [redditOutcome, youtubeOutcome] = await Promise.all([
+            runWithTimeout("Reddit sentiment lookup", REVIEW_TIMEOUT_MS, (signal) =>
+              fetchRedditSentiment(sanitized, signal),
+            ),
+            runWithTimeout("YouTube review lookup", REVIEW_TIMEOUT_MS, async (signal) => {
+              const outcome = await getYouTubeReviewSummary(sanitized, { signal });
+              if (!outcome.ok) {
+                throw new Error(outcome.error);
               }
-            : null,
-          reddit_error: isToolErrorResult(redditOutcome) ? redditOutcome.error : null,
-          youtube: youtube
-            ? {
-                has_signal: youtube.has_signal,
-                reviewer_consensus: youtube.reviewer_consensus ?? null,
-                specific_flaw: youtube.specific_flaw ?? null,
-                reviewer_sentiment_score: youtube.reviewer_sentiment_score ?? null,
-                video_title: youtube.video_title ?? null,
-                video_url: youtube.video_url ?? null,
-                channel_name: youtube.channel_name ?? null,
-              }
-            : null,
-          youtube_error: isToolErrorResult(youtubeOutcome)
-            ? youtubeOutcome.error
-            : null,
-        };
+              return outcome.data;
+            }),
+          ]);
 
-        cache.set(cacheKey, result);
+          const reddit = isToolErrorResult(redditOutcome) ? null : redditOutcome;
+          const youtube = isToolErrorResult(youtubeOutcome) ? null : youtubeOutcome;
 
-        emit({
-          kind: "review",
-          asin: matchedProduct?.asin ?? null,
-          title: matchedProduct?.title ?? sanitized,
-          reddit,
-          youtube,
-        });
+          const blended = computeBlendedSentimentScore(reddit, youtube);
 
-        return result;
-      },
+          // Structured "no signal" response — never an error.
+          const result = {
+            ok: true as const,
+            model_name: sanitized,
+            matched_product: matchedProduct
+              ? { asin: matchedProduct.asin, title: matchedProduct.title }
+              : null,
+            has_signal: blended !== null,
+            blended_sentiment_score: blended,
+            blend_weighting: "75% YouTube / 25% Reddit",
+            reddit: reddit
+              ? {
+                  has_signal: reddit.has_signal,
+                  sentiment_score: reddit.sentiment_score,
+                  community_verdict: reddit.community_verdict,
+                  top_complaints: reddit.top_complaints.slice(0, 3),
+                  matched_posts: reddit.matched_posts,
+                  summary_paragraph: reddit.summary_paragraph ?? null,
+                  top_post_url: reddit.top_post_url ?? null,
+                }
+              : null,
+            reddit_error: isToolErrorResult(redditOutcome) ? redditOutcome.error : null,
+            youtube: youtube
+              ? {
+                  has_signal: youtube.has_signal,
+                  reviewer_consensus: youtube.reviewer_consensus ?? null,
+                  specific_flaw: youtube.specific_flaw ?? null,
+                  reviewer_sentiment_score: youtube.reviewer_sentiment_score ?? null,
+                  video_title: youtube.video_title ?? null,
+                  video_url: youtube.video_url ?? null,
+                  channel_name: youtube.channel_name ?? null,
+                }
+              : null,
+            youtube_error: isToolErrorResult(youtubeOutcome)
+              ? youtubeOutcome.error
+              : null,
+          };
+
+          cache.set(cacheKey, result);
+
+          emit({
+            kind: "review",
+            asin: matchedProduct?.asin ?? null,
+            title: matchedProduct?.title ?? sanitized,
+            reddit,
+            youtube,
+          });
+
+          return result;
+        }),
     }),
 
     compare_products: tool({
@@ -784,57 +935,58 @@ export const createAgentTools = ({
         required: ["asins"],
         additionalProperties: false,
       }),
-      execute: async (input: unknown) => {
-        const guard = budgetGuard(budget);
-        if (guard) return guard;
+      execute: (input: unknown) =>
+        traced("compare_products", input, async () => {
+          const guard = budgetGuard(budget, trace);
+          if (guard) return guard;
 
-        if (!isCompareProductsInput(input)) {
-          return toolError(
-            "invalid_input",
-            "compare_products requires { asins: string[], criteria?: string }.",
-          );
-        }
-
-        emit({
-          kind: "activity",
-          phase: "consulting",
-          label: `Comparing ${input.asins.length} product${input.asins.length === 1 ? "" : "s"}`,
-        });
-
-        const found: AmazonScrapeResult[] = [];
-        const missing: string[] = [];
-
-        for (const rawAsin of input.asins.slice(0, 6)) {
-          const product = session.productsByAsin.get(rawAsin.trim().toUpperCase());
-          if (product) {
-            found.push(product);
-          } else {
-            missing.push(rawAsin);
+          if (!isCompareProductsInput(input)) {
+            return toolError(
+              "invalid_input",
+              "compare_products requires { asins: string[], criteria?: string }.",
+            );
           }
-        }
 
-        if (found.length === 0) {
-          return toolError(
-            "no_data",
-            "None of those ASINs are in this session.",
-            "Run search_products first, then compare ASINs from its results.",
-          );
-        }
+          emit({
+            kind: "activity",
+            phase: "consulting",
+            label: `Comparing ${input.asins.length} product${input.asins.length === 1 ? "" : "s"}`,
+          });
 
-        return {
-          ok: true as const,
-          criteria: input.criteria?.trim() || null,
-          missing_asins: missing,
-          products: found.map((product) => ({
-            asin: product.asin,
-            title: product.title,
-            price: product.price,
-            specs: compactSpecs(product.specs) ?? null,
-            match_flags: product.match_flags ?? null,
-            fallback_level: product.fallback_level ?? null,
-          })),
-        };
-      },
+          const found: AmazonScrapeResult[] = [];
+          const missing: string[] = [];
+
+          for (const rawAsin of input.asins.slice(0, 6)) {
+            const product = session.productsByAsin.get(rawAsin.trim().toUpperCase());
+            if (product) {
+              found.push(product);
+            } else {
+              missing.push(rawAsin);
+            }
+          }
+
+          if (found.length === 0) {
+            return toolError(
+              "no_data",
+              "None of those ASINs are in this session.",
+              "Run search_products first, then compare ASINs from its results.",
+            );
+          }
+
+          return {
+            ok: true as const,
+            criteria: input.criteria?.trim() || null,
+            missing_asins: missing,
+            products: found.map((product) => ({
+              asin: product.asin,
+              title: product.title,
+              price: product.price,
+              specs: compactSpecs(product.specs) ?? null,
+              match_flags: product.match_flags ?? null,
+              fallback_level: product.fallback_level ?? null,
+            })),
+          };
+        }),
     }),
   };
 };

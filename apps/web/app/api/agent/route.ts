@@ -27,6 +27,7 @@ import {
   recentUserText,
 } from "./requirements";
 import { createAgentSession, createAgentTools, type AgentEvent } from "./tools";
+import { startTrace } from "./trace";
 import { isAgentRequestBody } from "./types";
 
 export const maxDuration = 120;
@@ -108,6 +109,9 @@ export async function POST(request: Request) {
     /* Raw user words: the reranker's grounding text and every fallback path. */
     const rawUserText = recentUserText(history);
 
+    /* In-memory observability; readable at GET /api/debug/trace. */
+    const trace = startTrace();
+
     const stream = createUIMessageStream<AgentUIMessage>({
       execute: ({ writer }) => {
         const session = createAgentSession(knownProducts);
@@ -119,6 +123,7 @@ export async function POST(request: Request) {
           session,
           cache,
           budget,
+          trace,
           emit: (event) => {
             writer.write({ type: "data-agent", data: event, transient: true });
           },
@@ -159,6 +164,7 @@ export async function POST(request: Request) {
              * because it is not being allowed to produce text on this step.
              */
             if (stepNumber === 0 && probe.mustSearchNow && !session.hasSearched()) {
+              trace.markForcedFirstSearch();
               return {
                 ...(system ? { system } : {}),
                 toolChoice: { type: "tool" as const, toolName: "search_products" as const },
@@ -169,16 +175,31 @@ export async function POST(request: Request) {
           },
           onStepFinish: ({ usage }) => {
             budget.record(usage);
+            trace.step(usage);
+          },
+          onFinish: () => {
+            trace.finish("ok");
+          },
+          onAbort: () => {
+            trace.finish("aborted");
           },
           onError: ({ error }) => {
             console.error("[agent] stream error:", error);
+            trace.finish(
+              "error",
+              error instanceof Error ? error.message : String(error),
+            );
           },
         });
 
         writer.merge(result.toUIMessageStream<AgentUIMessage>({ sendReasoning: false }));
       },
-      onError: (error) =>
-        error instanceof Error ? error.message : "The agent hit an unexpected error.",
+      onError: (error) => {
+        const message =
+          error instanceof Error ? error.message : "The agent hit an unexpected error.";
+        trace.finish("error", message);
+        return message;
+      },
     });
 
     return createUIMessageStreamResponse({ stream });
