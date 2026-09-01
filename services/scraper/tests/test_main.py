@@ -307,5 +307,108 @@ class ProductFamilyDedupTests(unittest.TestCase):
         self.assertEqual(deduped[0].title, "Lenovo Legion 5")
 
 
+class SpecExtractionSignalTests(unittest.TestCase):
+    DETAIL_HTML = """
+    <html><body>
+      <span id="productTitle">ASUS ROG Zephyrus G16 16 inch OLED 240Hz Gaming Laptop</span>
+      <div id="feature-bullets"><ul>
+        <li><span class="a-list-item">NVIDIA GeForce RTX 4070 Laptop GPU</span></li>
+        <li><span class="a-list-item">Intel Core Ultra 9 185H processor</span></li>
+      </ul></div>
+      <table id="productDetails_techSpec_section_1">
+        <tr><th>RAM</th><td>32 GB DDR5</td></tr>
+        <tr><th>Hard Drive</th><td>1 TB SSD</td></tr>
+      </table>
+    </body></html>
+    """
+
+    def _item(self, title: str) -> main.AmazonScrapeResult:
+        return main.AmazonScrapeResult(
+            asin="AAAAAAAAAA",
+            title=title,
+            price="$2,499.00",
+            url="https://www.amazon.ca/dp/AAAAAAAAAA",
+        )
+
+    def test_full_detail_page_resolves_every_expected_field(self) -> None:
+        item = main._apply_spec_extraction(self._item("ASUS ROG Zephyrus G16"), self.DETAIL_HTML)
+
+        self.assertEqual(item.missing_spec_fields, [])
+        self.assertEqual(item.specs_confidence, 1.0)
+        self.assertEqual(item.specs["gpu_model"], "RTX 4070")
+        self.assertEqual(item.specs["display_type"], "OLED")
+        self.assertEqual(item.specs["refresh_rate"], "240Hz")
+
+    def test_detail_text_is_populated_and_capped(self) -> None:
+        item = main._apply_spec_extraction(self._item("ASUS ROG Zephyrus G16"), self.DETAIL_HTML)
+
+        self.assertIsInstance(item.detail_text, str)
+        self.assertLessEqual(len(item.detail_text), main.DETAIL_TEXT_MAX_CHARS)
+        self.assertIn("RAM: 32 GB DDR5", item.detail_text)
+        self.assertIn("NVIDIA GeForce RTX 4070", item.detail_text)
+
+    def test_detail_text_hard_caps_long_pages(self) -> None:
+        bullets = "".join(
+            f'<li><span class="a-list-item">{"spec detail bullet " * 12}{index}</span></li>'
+            for index in range(16)
+        )
+        html = f'<html><body><span id="productTitle">Long Page Laptop</span>' \
+               f'<div id="feature-bullets"><ul>{bullets}</ul></div></body></html>'
+        item = main._apply_spec_extraction(self._item("Long Page Laptop"), html)
+
+        self.assertIsNotNone(item.detail_text)
+        self.assertLessEqual(len(item.detail_text), main.DETAIL_TEXT_MAX_CHARS)
+
+    def test_unknown_hardware_naming_reports_missing_fields(self) -> None:
+        # Future hardware the current regexes cannot recognize.
+        html = """
+        <html><body>
+          <span id="productTitle">Acme Nova 16 Laptop</span>
+          <div id="feature-bullets"><ul>
+            <li><span class="a-list-item">GeForce RTX 6080 Ultra graphics</span></li>
+            <li><span class="a-list-item">Ryzen AI Max+ 799 processor</span></li>
+          </ul></div>
+        </body></html>
+        """
+        item = main._apply_spec_extraction(self._item("Acme Nova 16 Laptop"), html)
+
+        self.assertIn("cpu", item.missing_spec_fields)
+        self.assertIn("size", item.missing_spec_fields)
+        self.assertIn("refresh_rate", item.missing_spec_fields)
+        self.assertIn("display_type", item.missing_spec_fields)
+        self.assertLess(item.specs_confidence, 1.0)
+        # detail_text still carries the raw evidence for the AI pass.
+        self.assertIn("Ryzen AI Max+ 799", item.detail_text)
+
+    def test_title_only_extraction_without_detail_html(self) -> None:
+        item = main._apply_spec_extraction(
+            self._item("Lenovo Legion 5 RTX 4060 16GB laptop"), None
+        )
+
+        self.assertEqual(item.specs.get("gpu_model"), "RTX 4060")
+        self.assertIn("storage", item.missing_spec_fields)
+        self.assertIsNotNone(item.detail_text)
+
+    def test_missing_field_helper_treats_blank_strings_as_missing(self) -> None:
+        missing = main._missing_spec_fields({"gpu_model": "RTX 4070", "cpu": "   ", "ram": None})
+
+        self.assertNotIn("gpu_model", missing)
+        self.assertIn("cpu", missing)
+        self.assertIn("ram", missing)
+        self.assertEqual(main._specs_confidence(missing), round(1 / len(main.EXPECTED_SPEC_FIELDS), 3))
+
+    def test_new_fields_survive_cache_serialization_roundtrip(self) -> None:
+        item = main._apply_spec_extraction(self._item("ASUS ROG Zephyrus G16"), self.DETAIL_HTML)
+        restored = main._deserialize_cached_items([main._to_model_dump(item)])
+
+        self.assertEqual(len(restored), 1)
+        self.assertEqual(restored[0].detail_text, item.detail_text)
+        self.assertEqual(restored[0].missing_spec_fields, item.missing_spec_fields)
+        self.assertEqual(restored[0].specs_confidence, item.specs_confidence)
+
+    def test_cache_entry_version_is_bumped_past_six(self) -> None:
+        self.assertGreater(main.CACHE_ENTRY_VERSION, 6)
+
+
 if __name__ == "__main__":
     unittest.main()

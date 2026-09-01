@@ -64,6 +64,16 @@ CPU_PATTERN = re.compile(
     re.IGNORECASE,
 )
 LAPTOP_PATTERN = re.compile(r"\b(laptop|notebook)\b", re.IGNORECASE)
+DETAIL_TEXT_MAX_CHARS = 1200
+EXPECTED_SPEC_FIELDS: tuple[str, ...] = (
+    "gpu_model",
+    "cpu",
+    "ram",
+    "storage",
+    "size",
+    "refresh_rate",
+    "display_type",
+)
 GAMING_SIGNAL_PATTERN = re.compile(
     r"\b(gaming|rog|legion|omen|strix|predator|blade|zephyrus|raider|nitro|tuf|aorus|victus)\b",
     re.IGNORECASE,
@@ -206,7 +216,7 @@ QUERY_STOPWORDS = {
 CACHE_FILE = Path(gettempdir()) / "scrapler_amazon_ca_cache.json"
 CACHE_TTL_SECONDS = 60 * 60 * 6
 MAX_CACHE_ENTRIES = 350
-CACHE_ENTRY_VERSION = 6
+CACHE_ENTRY_VERSION = 7
 AMAZON_BROWSER_HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
@@ -232,6 +242,9 @@ class AmazonScrapeResult(BaseModel):
     price: str
     url: str
     specs: Optional[Dict[str, Any]] = None
+    detail_text: Optional[str] = None
+    missing_spec_fields: Optional[List[str]] = None
+    specs_confidence: Optional[float] = None
     match_flags: Optional[Dict[str, Any]] = None
     score_breakdown: Optional[Dict[str, Any]] = None
     fallback_level: Optional[str] = None
@@ -968,7 +981,88 @@ def _extract_structured_specs(item: AmazonScrapeResult, detail_html: str | None)
         "detail_bullets": bullets or None,
         "detail_pairs": table_pairs or None,
         "combined_text": combined_text,
+        "detail_text": _build_detail_text(title, detail_title, bullets, table_pairs),
     }
+
+
+def _build_detail_text(
+    title: str,
+    detail_title: str,
+    bullets: Iterable[str],
+    table_pairs: Dict[str, str],
+    max_chars: int = DETAIL_TEXT_MAX_CHARS,
+) -> str | None:
+    """Token-bounded slice of the meaningful detail-page text for AI spec interpretation."""
+    segments: list[str] = []
+    seen: set[str] = set()
+
+    for candidate in [detail_title or title]:
+        cleaned = _clean_text(candidate)
+        if cleaned:
+            segments.append(cleaned)
+            seen.add(cleaned.lower())
+
+    for key, value in table_pairs.items():
+        pair = _clean_text(f"{key}: {value}")
+        if pair and pair.lower() not in seen:
+            segments.append(pair)
+            seen.add(pair.lower())
+
+    for bullet in bullets:
+        cleaned = _clean_text(str(bullet))
+        if cleaned and cleaned.lower() not in seen:
+            segments.append(cleaned)
+            seen.add(cleaned.lower())
+
+    if not segments:
+        return None
+
+    text = ""
+    for segment in segments:
+        candidate = segment if not text else f"{text} | {segment}"
+        if len(candidate) > max_chars:
+            break
+        text = candidate
+
+    if not text:
+        text = segments[0][:max_chars]
+
+    return text or None
+
+
+def _missing_spec_fields(specs: Dict[str, Any]) -> list[str]:
+    """Expected spec fields the deterministic regex pass failed to resolve."""
+    missing: list[str] = []
+    for field in EXPECTED_SPEC_FIELDS:
+        value = specs.get(field)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            missing.append(field)
+    return missing
+
+
+def _specs_confidence(missing_fields: Iterable[str]) -> float:
+    total = len(EXPECTED_SPEC_FIELDS)
+    if total == 0:
+        return 1.0
+    resolved = total - len([field for field in missing_fields if field in EXPECTED_SPEC_FIELDS])
+    return round(max(resolved, 0) / total, 3)
+
+
+def _apply_spec_extraction(item: AmazonScrapeResult, detail_html: str | None) -> AmazonScrapeResult:
+    """Run the regex fast path and attach the AI-handoff signals to the item."""
+    specs = _extract_structured_specs(item, detail_html)
+    item.specs = {
+        key: value
+        for key, value in specs.items()
+        if key not in ("combined_text", "detail_text") and value is not None
+    }
+    detail_text = specs.get("detail_text")
+    item.detail_text = detail_text if isinstance(detail_text, str) and detail_text else None
+    missing = _missing_spec_fields(item.specs)
+    item.missing_spec_fields = missing
+    item.specs_confidence = _specs_confidence(missing)
+    item.match_flags = item.match_flags or {}
+    return item
 
 
 async def _fetch_detail_specs(item: AmazonScrapeResult, semaphore: asyncio.Semaphore) -> AmazonScrapeResult:
@@ -979,10 +1073,7 @@ async def _fetch_detail_specs(item: AmazonScrapeResult, semaphore: asyncio.Semap
         except Exception:
             detail_html = ""
 
-        specs = _extract_structured_specs(item, detail_html)
-        item.specs = {key: value for key, value in specs.items() if key != "combined_text" and value is not None}
-        item.match_flags = item.match_flags or {}
-        return item
+        return _apply_spec_extraction(item, detail_html)
 
 
 async def _enrich_candidates(items: list[AmazonScrapeResult]) -> list[AmazonScrapeResult]:
@@ -999,7 +1090,12 @@ async def _enrich_candidates(items: list[AmazonScrapeResult]) -> list[AmazonScra
     by_asin = {item.asin: item for item in enriched}
     merged: list[AmazonScrapeResult] = []
     for item in items:
-        merged.append(by_asin.get(item.asin, item))
+        candidate = by_asin.get(item.asin)
+        if candidate is None:
+            # Not detail-enriched: still run the title-only regex pass so the
+            # AI-handoff signals exist for every returned product.
+            candidate = _apply_spec_extraction(item, None)
+        merged.append(candidate)
     return merged
 
 

@@ -8,6 +8,15 @@ export type AmazonScrapeResult = {
   specs?: Record<string, unknown> | null;
   match_flags?: Record<string, unknown> | null;
   fallback_level?: string | null;
+  /* Phase 2: raw detail evidence + regex coverage signals from the scraper. */
+  detail_text?: string | null;
+  missing_spec_fields?: string[] | null;
+  specs_confidence?: number | null;
+  /* Phase 2/3: AI-interpreted specs and AI relevance judgment, attached in tools.ts. */
+  ai_specs?: Record<string, unknown> | null;
+  ai_score?: number | null;
+  ai_reason?: string | null;
+  ai_tradeoff?: string | null;
 };
 
 export type ScrapeApiResponse = {

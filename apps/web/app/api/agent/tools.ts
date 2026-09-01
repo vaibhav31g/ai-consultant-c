@@ -1,5 +1,7 @@
 import { jsonSchema, tool } from "ai";
 
+import { enrichSpecsWithAI, type EnrichedSpecs } from "../extract-specs/service";
+import { rerankProducts, type RerankCandidate } from "../rerank/service";
 import { getYouTubeReviewSummary } from "../youtube-review/service";
 import type { SummarizedYouTubeReviewResponse } from "../youtube-review/service";
 import {
@@ -171,7 +173,10 @@ const toModelProduct = (product: AmazonScrapeResult) => ({
   asin: product.asin,
   title: product.title.slice(0, MAX_TITLE_CHARS),
   price: product.price,
-  specs: compactSpecs(product.specs),
+  specs: compactSpecs({ ...(product.specs ?? {}), ...(product.ai_specs ?? {}) }),
+  fit_score: product.ai_score ?? undefined,
+  fit_reason: product.ai_reason ?? undefined,
+  tradeoff: product.ai_tradeoff ?? undefined,
 });
 
 /* ------------------------------------------------------------------ */
@@ -312,6 +317,8 @@ export type AgentActivityPhase =
 export type AgentEmitter = (event: AgentEvent) => void;
 
 type ToolDeps = {
+  /** Free-form user requirements, used as the reranker's judgment context. */
+  userIntent: string;
   session: AgentSession;
   cache: ToolResultCache;
   budget: UsageBudget;
@@ -327,7 +334,121 @@ const budgetGuard = (budget: UsageBudget) =>
       )
     : null;
 
-export const createAgentTools = ({ session, cache, budget, emit }: ToolDeps) => {
+/* ------------------------------------------------------------------ */
+/* AI interpretation layer (Phase 2 + 3)                                */
+/*                                                                      */
+/* The scraper still owns the deterministic half of ranking — budget    */
+/* hard cap, ASIN/product-family dedupe, must-have constraint filters,  */
+/* accessory rejection. Those are safety and stay in Python.            */
+/*                                                                      */
+/* What runs here is the judgment half: AI fills spec fields the        */
+/* scraper's regexes could not resolve (so new hardware generations do  */
+/* not silently produce nulls), then an AI reranker orders the          */
+/* survivors against the user's actual stated needs. Both degrade to    */
+/* the scraper's own output and never throw.                            */
+/* ------------------------------------------------------------------ */
+
+/** Products we bother spending model tokens interpreting. */
+const MAX_AI_JUDGED_PRODUCTS = 24;
+
+const toAiSpecs = (enriched: EnrichedSpecs): Record<string, unknown> => {
+  const specs: Record<string, unknown> = {};
+
+  for (const [key, value] of Object.entries(enriched)) {
+    if (key === "asin" || key === "source") continue;
+    if (value !== null && value !== undefined) {
+      specs[key] = value;
+    }
+  }
+
+  return specs;
+};
+
+/**
+ * Enrich specs, then rerank. Runs outside the search timeout on purpose: both
+ * calls self-limit and self-degrade, and stacking them inside the 30s scrape
+ * budget would make a slow model look like a scraper failure.
+ */
+const applyAiJudgment = async (
+  products: AmazonScrapeResult[],
+  intent: string,
+  emit: AgentEmitter,
+): Promise<AmazonScrapeResult[]> => {
+  if (products.length === 0) {
+    return products;
+  }
+
+  const judged = products.slice(0, MAX_AI_JUDGED_PRODUCTS);
+  const remainder = products.slice(MAX_AI_JUDGED_PRODUCTS);
+
+  emit({
+    kind: "activity",
+    phase: "consulting",
+    label: `Interpreting specs on ${judged.length} product${judged.length === 1 ? "" : "s"}`,
+  });
+
+  const enriched = await enrichSpecsWithAI(
+    judged.map((product) => ({
+      asin: product.asin,
+      title: product.title,
+      detail_text: product.detail_text ?? null,
+      missing_spec_fields: product.missing_spec_fields ?? null,
+      specs: product.specs ?? null,
+    })),
+  );
+
+  const enrichedByAsin = new Map(
+    enriched.map((entry) => [entry.asin.toUpperCase(), entry]),
+  );
+
+  const withSpecs = judged.map((product) => {
+    const match = enrichedByAsin.get(product.asin.toUpperCase());
+    return match ? { ...product, ai_specs: toAiSpecs(match) } : product;
+  });
+
+  emit({
+    kind: "activity",
+    phase: "consulting",
+    label: "Ranking candidates against your requirements",
+  });
+
+  const candidates: RerankCandidate[] = withSpecs.map((product) => ({
+    asin: product.asin,
+    title: product.title,
+    price: product.price,
+    specs: compactSpecs({ ...(product.specs ?? {}), ...(product.ai_specs ?? {}) }) ?? null,
+  }));
+
+  const ranked = await rerankProducts({ intent, candidates });
+
+  const byAsin = new Map(
+    withSpecs.map((product) => [product.asin.toUpperCase(), product]),
+  );
+  const reordered: AmazonScrapeResult[] = [];
+
+  for (const entry of ranked) {
+    const product = byAsin.get(entry.asin.toUpperCase());
+    if (!product) continue;
+    byAsin.delete(entry.asin.toUpperCase());
+    reordered.push({
+      ...product,
+      ai_score: entry.score,
+      ai_reason: entry.reason,
+      ai_tradeoff: entry.tradeoff,
+    });
+  }
+
+  // Anything the reranker dropped keeps its original relative order.
+  for (const product of withSpecs) {
+    if (byAsin.has(product.asin.toUpperCase())) {
+      reordered.push(product);
+    }
+  }
+
+  return [...reordered, ...remainder];
+};
+
+export const createAgentTools = ({ userIntent, session, cache, budget, emit }: ToolDeps) => {
   const runSearch = async (rawKeywords: string, rawLimit: number | undefined) => {
     const keywords = rawKeywords.trim();
     const limit = clampSearchLimit(rawLimit, DEFAULT_SCRAPE_LIMIT);
@@ -359,21 +480,24 @@ export const createAgentTools = ({ session, cache, budget, emit }: ToolDeps) => 
       return outcome;
     }
 
-    for (const product of outcome) {
-      session.productsByAsin.set(product.asin.toUpperCase(), product);
-    }
-    session.lastSearch = outcome;
-    session.lastKeywords = keywords;
-
-    emit({ kind: "products", keywords, products: outcome });
     emit({
       kind: "activity",
       phase: "consulting",
       label: `Found ${outcome.length} product${outcome.length === 1 ? "" : "s"}`,
     });
 
+    const ranked = await applyAiJudgment(outcome, userIntent || keywords, emit);
+
+    for (const product of ranked) {
+      session.productsByAsin.set(product.asin.toUpperCase(), product);
+    }
+    session.lastSearch = ranked;
+    session.lastKeywords = keywords;
+
+    emit({ kind: "products", keywords, products: ranked });
+
     const result =
-      outcome.length === 0
+      ranked.length === 0
         ? {
             ok: true as const,
             keywords,
@@ -384,8 +508,8 @@ export const createAgentTools = ({ session, cache, budget, emit }: ToolDeps) => 
         : {
             ok: true as const,
             keywords,
-            total_found: outcome.length,
-            products: outcome.slice(0, MAX_PRODUCTS_TO_MODEL).map(toModelProduct),
+            total_found: ranked.length,
+            products: ranked.slice(0, MAX_PRODUCTS_TO_MODEL).map(toModelProduct),
           };
 
     cache.set(cacheKey, result);

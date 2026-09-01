@@ -72,12 +72,28 @@ export async function POST(request: Request) {
       return Response.json({ error: "No usable messages provided." }, { status: 400 });
     }
 
+    /*
+     * The reranker judges candidates against what the user actually said, in
+     * their own words — not a rebuilt slot summary. Recent user turns carry the
+     * requirements ("quiet", "runs Solidworks", "lasts a lecture day") that a
+     * fixed schema would have dropped.
+     */
+    const userIntent = messages
+      .filter((message) => message.role === "user")
+      .slice(-4)
+      .map((message) =>
+        typeof message.content === "string" ? message.content : "",
+      )
+      .filter(Boolean)
+      .join("\n");
+
     const stream = createUIMessageStream<AgentUIMessage>({
       execute: ({ writer }) => {
         const session = createAgentSession(knownProducts);
         const cache = createToolResultCache();
         const budget = createUsageBudget();
         const tools = createAgentTools({
+          userIntent,
           session,
           cache,
           budget,
