@@ -226,7 +226,9 @@ All run from the repository root.
 | `npm run test` | Scraper unit tests (stdlib `unittest`) |
 
 Docker: `docker compose up --build`. The web container waits on the scraper's
-`/health` check, and `apps/web/.env.local` must exist first.
+`/health` check when both are started; `docker compose up web` can run alone
+(search will fail until the pipeline is up). `apps/web/.env.local` must exist
+first.
 
 ---
 
@@ -274,15 +276,10 @@ per worker, which is a real limitation and is stated here rather than hidden.
 
 ```
 ai-consultant/
-├── apps/web/                  Next.js app + all LLM reasoning
-│   └── app/api/
-│       ├── agent/             the tool loop: route, tools, guardrails,
-│       │                      prompt, requirements, trace
-│       ├── extract-specs/     AI spec interpretation (fills regex misses)
-│       ├── rerank/            AI relevance ordering (reorder-only)
-│       ├── youtube-review/    transcript → consensus + flaw + score
-│       └── debug/trace/       read-only trace endpoint
-├── services/scraper/          FastAPI: Amazon, Reddit, YouTube. No LLM calls
+├── apps/web/                  Next.js chat UI + all LLM reasoning
+│   ├── app/                   pages and API routes (agent, judgment layers)
+│   └── lib/pipeline/          the only FastAPI client — server-side
+├── services/scraper/          FastAPI data pipeline: Amazon, Reddit, YouTube
 │   ├── main.py                scrape pipeline, ranking, cache
 │   ├── security.py            shared-secret check + per-IP rate limiter
 │   └── scrapers/              self-contained reddit + youtube routers

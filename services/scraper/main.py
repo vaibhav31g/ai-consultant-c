@@ -258,7 +258,15 @@ class ScrapeResponse(BaseModel):
     debug: Optional[Dict[str, Any]] = None
 
 
-app = FastAPI(title="Amazon Scraper API", version="2.0.0")
+app = FastAPI(
+    title="Shopping data pipeline",
+    description=(
+        "Deterministic Amazon.ca, Reddit, and YouTube data plane. The Next.js "
+        "app (apps/web) is the only intended client — the browser never calls "
+        "this service. No LLM calls happen here."
+    ),
+    version="2.0.0",
+)
 
 _rate_limit_requests, _rate_limit_window = security.read_rate_limit_settings()
 _rate_limiter = security.SlidingWindowRateLimiter(

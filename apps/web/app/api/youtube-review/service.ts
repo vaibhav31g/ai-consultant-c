@@ -1,19 +1,8 @@
 import { google } from "@ai-sdk/google";
 import { generateText } from "ai";
 
-import { scraperHeaders, scraperUrl } from "../scraper-client";
-
-type BackendYouTubeTranscriptResponse = {
-  has_signal: boolean;
-  matched_model?: string | null;
-  video_id?: string | null;
-  video_url?: string | null;
-  video_title?: string | null;
-  channel_name?: string | null;
-  duration_text?: string | null;
-  transcript_language?: string | null;
-  transcript_text?: string | null;
-};
+import { getYouTubeTranscript, PipelineError } from "@/lib/pipeline";
+import type { YouTubeTranscriptResponse } from "@/lib/pipeline/types";
 
 export type SummarizedYouTubeReviewResponse = {
   has_signal: boolean;
@@ -30,61 +19,6 @@ type ReviewSummaryFields = {
   reviewer_consensus: string | null;
   specific_flaw: string | null;
   reviewer_sentiment_score: number | null;
-};
-
-const isNullableString = (value: unknown): value is string | null =>
-  value === null || typeof value === "string";
-
-const isBackendYouTubeTranscriptResponse = (
-  value: unknown,
-): value is BackendYouTubeTranscriptResponse => {
-  if (!value || typeof value !== "object") {
-    return false;
-  }
-
-  const candidate = value as Partial<BackendYouTubeTranscriptResponse>;
-  return (
-    typeof candidate.has_signal === "boolean" &&
-    (candidate.matched_model === undefined || isNullableString(candidate.matched_model)) &&
-    (candidate.video_id === undefined || isNullableString(candidate.video_id)) &&
-    (candidate.video_url === undefined || isNullableString(candidate.video_url)) &&
-    (candidate.video_title === undefined || isNullableString(candidate.video_title)) &&
-    (candidate.channel_name === undefined || isNullableString(candidate.channel_name)) &&
-    (candidate.duration_text === undefined || isNullableString(candidate.duration_text)) &&
-    (candidate.transcript_language === undefined ||
-      isNullableString(candidate.transcript_language)) &&
-    (candidate.transcript_text === undefined || isNullableString(candidate.transcript_text))
-  );
-};
-
-const safeParseJson = async (response: Response): Promise<unknown> => {
-  try {
-    return await response.json();
-  } catch {
-    return null;
-  }
-};
-
-const readErrorMessage = (payload: unknown, fallback: string): string => {
-  if (
-    payload &&
-    typeof payload === "object" &&
-    "error" in payload &&
-    typeof (payload as { error: unknown }).error === "string"
-  ) {
-    return (payload as { error: string }).error;
-  }
-
-  if (
-    payload &&
-    typeof payload === "object" &&
-    "detail" in payload &&
-    typeof (payload as { detail: unknown }).detail === "string"
-  ) {
-    return (payload as { detail: string }).detail;
-  }
-
-  return fallback;
 };
 
 const parseJsonObject = (text: string): unknown | null => {
@@ -114,7 +48,7 @@ const clampSentimentScore = (value: number): number =>
   Math.max(1, Math.min(10, Math.round(value)));
 
 const normalizeSummaryResponse = (
-  backend: BackendYouTubeTranscriptResponse,
+  backend: YouTubeTranscriptResponse,
   reviewer_consensus: string | null,
   specific_flaw: string | null,
   reviewer_sentiment_score: number | null,
@@ -311,8 +245,8 @@ export type YouTubeReviewServiceResult =
   | { ok: false; status: number; error: string };
 
 /**
- * Fetches the YouTube transcript signal from the scraper service and summarizes
- * it with Gemini. Shared by the /api/youtube-review route and the agent's
+ * Fetches the YouTube transcript from the data pipeline and summarizes it with
+ * Gemini. Shared by the /api/youtube-review route and the agent's
  * get_review_signals tool so both paths produce identical review payloads.
  */
 export const getYouTubeReviewSummary = async (
@@ -325,30 +259,14 @@ export const getYouTubeReviewSummary = async (
     return { ok: false, status: 400, error: "Missing model_name query parameter." };
   }
 
-  const params = new URLSearchParams({ model_name: modelName });
-  const backendResponse = await fetch(
-    scraperUrl("/api/verify-youtube", params),
-    { cache: "no-store", headers: scraperHeaders(), signal: options.signal },
-  );
-  const backendPayload = await safeParseJson(backendResponse);
-
-  if (!backendResponse.ok) {
-    return {
-      ok: false,
-      status: backendResponse.status,
-      error: readErrorMessage(
-        backendPayload,
-        "Failed to fetch YouTube review transcript.",
-      ),
-    };
-  }
-
-  if (!isBackendYouTubeTranscriptResponse(backendPayload)) {
-    return {
-      ok: false,
-      status: 502,
-      error: "YouTube transcript API returned an invalid response.",
-    };
+  let backendPayload: YouTubeTranscriptResponse;
+  try {
+    backendPayload = await getYouTubeTranscript(modelName, { signal: options.signal });
+  } catch (error) {
+    if (error instanceof PipelineError) {
+      return { ok: false, status: error.status, error: error.message };
+    }
+    throw error;
   }
 
   if (!backendPayload.has_signal || !backendPayload.transcript_text?.trim()) {

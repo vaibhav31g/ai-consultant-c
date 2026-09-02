@@ -63,18 +63,28 @@ app/
 └── api/
     ├── agent/
     │   ├── route.ts            streaming endpoint + step control
-    │   ├── tools.ts            tool definitions, session state, scraper calls
+    │   ├── tools.ts            tool definitions, session state, pipeline calls
     │   ├── guardrails.ts       step cap, token budget, timeouts, dedupe cache
     │   ├── prompt.ts           system prompt and context blocks
     │   ├── requirements.ts     open-ended constraints, hard/soft routing
     │   ├── trace.ts            bounded in-memory request traces
-    │   └── types.ts            wire types + hand-written isX guards
+    │   └── types.ts            agent request types + AI-enriched product fields
     ├── extract-specs/service.ts
     ├── rerank/service.ts
     ├── youtube-review/service.ts
-    ├── scraper-client.ts       base URL + shared-secret header
     └── debug/trace/route.ts
+lib/
+├── http.ts                     JSON / error helpers (UI-safe)
+└── pipeline/                   the only FastAPI integration surface
+    ├── types.ts                pipeline wire types + isX guards (UI-safe)
+    ├── config.ts               base URL + token (server-only)
+    └── client.ts               scrape / reddit / youtube fetch (server-only)
 ```
+
+`lib/pipeline/client.ts` is marked `server-only`. The chat UI must not import it;
+import types from `lib/pipeline/types.ts` if the browser needs the product shape.
+New FastAPI call sites go through this client — do not `fetch` the pipeline from
+a route.
 
 ## Conventions
 

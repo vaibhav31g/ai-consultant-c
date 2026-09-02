@@ -2,7 +2,7 @@ import { jsonSchema, tool } from "ai";
 
 import { enrichSpecsWithAI, type EnrichedSpecs } from "../extract-specs/service";
 import { rerankProducts, type RerankCandidate } from "../rerank/service";
-import { scraperHeaders, scraperUrl } from "../scraper-client";
+import { getRedditSentiment, scrapeProducts } from "@/lib/pipeline";
 import { getYouTubeReviewSummary } from "../youtube-review/service";
 import type { SummarizedYouTubeReviewResponse } from "../youtube-review/service";
 import {
@@ -25,14 +25,7 @@ import {
   type RequirementsHandle,
 } from "./requirements";
 import type { TraceRecorder } from "./trace";
-import {
-  isRedditSentimentResponse,
-  isScrapeApiResponse,
-  readErrorMessage,
-  safeParseJson,
-  type AmazonScrapeResult,
-  type RedditSentimentResponse,
-} from "./types";
+import type { AmazonScrapeResult, RedditSentimentResponse } from "./types";
 
 const DEFAULT_SCRAPE_LIMIT = 48;
 /** How many products we hand back to the model per search (token control). */
@@ -190,55 +183,19 @@ const toModelProduct = (product: AmazonScrapeResult) => ({
 });
 
 /* ------------------------------------------------------------------ */
-/* Scraper calls                                                        */
+/* Data-pipeline calls (FastAPI — never from the browser)               */
 /* ------------------------------------------------------------------ */
 
-const fetchProducts = async (
+const fetchProducts = (
   keywords: string,
   limit: number,
   signal: AbortSignal,
-): Promise<AmazonScrapeResult[]> => {
-  const params = new URLSearchParams({ keywords, limit: String(limit) });
-  const response = await fetch(scraperUrl("/scrape", params), {
-    cache: "no-store",
-    headers: scraperHeaders(),
-    signal,
-  });
-  const payload = await safeParseJson(response);
+): Promise<AmazonScrapeResult[]> => scrapeProducts(keywords, limit, { signal });
 
-  if (!response.ok) {
-    throw new Error(readErrorMessage(payload, "Scraper API request failed."));
-  }
-
-  if (!isScrapeApiResponse(payload)) {
-    throw new Error("Scraper API returned an invalid response.");
-  }
-
-  return payload.data;
-};
-
-const fetchRedditSentiment = async (
+const fetchRedditSentiment = (
   modelName: string,
   signal: AbortSignal,
-): Promise<RedditSentimentResponse> => {
-  const params = new URLSearchParams({ model_name: modelName });
-  const response = await fetch(scraperUrl("/api/verify-sentiment", params), {
-    cache: "no-store",
-    headers: scraperHeaders(),
-    signal,
-  });
-  const payload = await safeParseJson(response);
-
-  if (!response.ok) {
-    throw new Error(readErrorMessage(payload, "Failed to verify Reddit sentiment."));
-  }
-
-  if (!isRedditSentimentResponse(payload)) {
-    throw new Error("Reddit sentiment API returned an invalid response.");
-  }
-
-  return payload;
-};
+): Promise<RedditSentimentResponse> => getRedditSentiment(modelName, { signal });
 
 /* ------------------------------------------------------------------ */
 /* Product matching for review lookups                                  */
@@ -710,7 +667,7 @@ export const createAgentTools = ({
   return {
     search_products: tool({
       description:
-        "Search Amazon.ca for products via the scraper service. Call this once you know what the user wants and at least one constraint (budget or a key spec). Returns a ranked, deduped candidate list.",
+        "Search Amazon.ca for products via the data pipeline. Call this once you know what the user wants and at least one constraint (budget or a key spec). Returns a ranked, deduped candidate list.",
       inputSchema: jsonSchema<{ keywords: string; limit?: number }>({
         type: "object",
         properties: {

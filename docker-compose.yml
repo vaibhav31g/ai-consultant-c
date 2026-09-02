@@ -36,7 +36,10 @@ services:
       - ./apps/web/.env.local
     environment:
       SCRAPER_API_BASE_URL: http://scraper:8000
+    # required: false so `docker compose up web` starts without the pipeline.
+    # When both services are started, still wait until /health is green.
     depends_on:
       scraper:
         condition: service_healthy
+        required: false
     restart: unless-stopped

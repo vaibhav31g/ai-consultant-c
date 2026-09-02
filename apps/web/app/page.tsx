@@ -9,29 +9,18 @@ import {
 } from "react";
 import ReactMarkdown from "react-markdown";
 
-type AmazonScrapeResult = {
-  asin: string;
-  title: string;
-  price: string;
-  url: string;
-};
+import { readErrorMessage, safeParseJson } from "@/lib/http";
+import {
+  isAmazonScrapeResult,
+  isRedditSentimentResponse,
+  type AmazonScrapeResult,
+  type RedditSentimentResponse,
+} from "@/lib/pipeline/types";
 
 type ChatMessage = {
   id: string;
   role: "user" | "assistant";
   content: string;
-};
-
-type RedditSentimentResponse = {
-  top_complaints: string[];
-  community_verdict: string;
-  sentiment_score: number;
-  has_signal: boolean;
-  matched_posts: number;
-  summary_paragraph?: string | null;
-  matched_model?: string | null;
-  matched_subreddits?: string[];
-  top_post_url?: string | null;
 };
 
 type YouTubeReviewResponse = {
@@ -52,54 +41,6 @@ type ProductSignalEntry = {
 };
 
 const makeId = () => `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-
-const isAmazonScrapeResult = (value: unknown): value is AmazonScrapeResult => {
-  if (!value || typeof value !== "object") {
-    return false;
-  }
-
-  const candidate = value as Partial<AmazonScrapeResult>;
-
-  return (
-    typeof candidate.asin === "string" &&
-    typeof candidate.title === "string" &&
-    typeof candidate.price === "string" &&
-    typeof candidate.url === "string"
-  );
-};
-
-const isRedditSentimentResponse = (
-  value: unknown,
-): value is RedditSentimentResponse => {
-  if (!value || typeof value !== "object") {
-    return false;
-  }
-
-  const candidate = value as Partial<RedditSentimentResponse>;
-
-  return (
-    Array.isArray(candidate.top_complaints) &&
-    candidate.top_complaints.every((item) => typeof item === "string") &&
-    typeof candidate.community_verdict === "string" &&
-    typeof candidate.sentiment_score === "number" &&
-    Number.isFinite(candidate.sentiment_score) &&
-    typeof candidate.has_signal === "boolean" &&
-    typeof candidate.matched_posts === "number" &&
-    Number.isFinite(candidate.matched_posts) &&
-    (candidate.summary_paragraph === undefined ||
-      candidate.summary_paragraph === null ||
-      typeof candidate.summary_paragraph === "string") &&
-    (candidate.matched_model === undefined ||
-      candidate.matched_model === null ||
-      typeof candidate.matched_model === "string") &&
-    (candidate.top_post_url === undefined ||
-      candidate.top_post_url === null ||
-      typeof candidate.top_post_url === "string") &&
-    (candidate.matched_subreddits === undefined ||
-      (Array.isArray(candidate.matched_subreddits) &&
-        candidate.matched_subreddits.every((item) => typeof item === "string")))
-  );
-};
 
 const isYouTubeReviewResponse = (
   value: unknown,
@@ -135,35 +76,6 @@ const isYouTubeReviewResponse = (
       (typeof candidate.reviewer_sentiment_score === "number" &&
         Number.isFinite(candidate.reviewer_sentiment_score)))
   );
-};
-
-const safeParseJson = async (response: Response): Promise<unknown> => {
-  try {
-    return await response.json();
-  } catch {
-    return null;
-  }
-};
-
-const readErrorMessage = (payload: unknown, fallback: string): string => {
-  if (
-    payload &&
-    typeof payload === "object" &&
-    "error" in payload &&
-    typeof (payload as { error: unknown }).error === "string"
-  ) {
-    return (payload as { error: string }).error;
-  }
-  if (
-    payload &&
-    typeof payload === "object" &&
-    "detail" in payload &&
-    typeof (payload as { detail: unknown }).detail === "string"
-  ) {
-    return (payload as { detail: string }).detail;
-  }
-
-  return fallback;
 };
 
 const extractAmazonAsins = (content: string): string[] => {
@@ -1218,13 +1130,14 @@ export default function Home() {
               {isConsulting && !isScraping && (
                 <div className="inline-flex items-center gap-3 rounded-full border border-cyan-300/20 bg-cyan-300/10 px-4 py-2 text-sm text-cyan-50">
                   <span className="h-2 w-2 animate-pulse rounded-full bg-cyan-300" />
-                  {agentActivity ?? "Analyzing scraped results..."}
+                  {agentActivity ?? "Analyzing product matches..."}
                 </div>
               )}
 
               {lastScrapedItems && !isScraping && (
                 <div className="text-xs text-slate-400">
-                  Received {lastScrapedItems.length} scraped item{lastScrapedItems.length === 1 ? "" : "s"} from scraper API.
+                  Found {lastScrapedItems.length} matching product
+                  {lastScrapedItems.length === 1 ? "" : "s"}.
                 </div>
               )}
 
@@ -1265,8 +1178,8 @@ export default function Home() {
               </button>
             </div>
             <p className="text-xs text-slate-500">
-              Press Enter twice to send (or use Send). Shift+Enter adds a line without sending. This app fetches
-              scraped Amazon JSON from your Python scraper API. No scraping runs in Next.js.
+              Press Enter twice to send (or use Send). Shift+Enter adds a line without sending.
+              The chat talks only to this app; product search runs on a separate data service.
             </p>
           </form>
         </footer>

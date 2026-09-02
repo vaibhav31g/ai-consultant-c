@@ -11,6 +11,7 @@ than an edit.
 | [0003](0003-regex-fast-path-with-ai-fill.md) | Keep the regex fast path and have AI fill only its misses | Accepted |
 | [0004](0004-open-ended-constraints.md) | Open-ended constraints instead of fixed preference slots | Accepted |
 | [0005](0005-transient-data-stream-parts.md) | Transient data-stream parts so full payloads bypass model context | Accepted |
+| [0006](0006-pipeline-client.md) | Typed pipeline client as the only FastAPI seam | Accepted |
 
 Format: context, decision, consequences. Consequences include the costs, because
 an ADR that only lists benefits is marketing.

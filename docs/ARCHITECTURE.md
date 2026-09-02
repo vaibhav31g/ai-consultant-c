@@ -3,6 +3,7 @@
 How a message becomes a recommendation, and why each piece sits where it does.
 
 - [Request lifecycle](#request-lifecycle)
+- [Service boundary](#service-boundary)
 - [The tool surface](#the-tool-surface)
 - [Guardrails](#guardrails)
 - [The requirements layer](#the-requirements-layer)
@@ -89,6 +90,31 @@ truncated summary of at most 20 products.
 That split is the reason full-fidelity UI data costs zero model tokens.
 `page.tsx` parses those SSE frames and maps activity phases onto its existing
 loading flags plus an `agentActivity` label.
+
+---
+
+## Service boundary
+
+The browser never talks to FastAPI. The chat UI posts only to `POST /api/agent`.
+Every Amazon / Reddit / YouTube call goes through `apps/web/lib/pipeline/`, a
+server-only client with the pipeline's wire types and `isX` guards.
+
+```
+Browser  →  Next.js UI
+              ↓  POST /api/agent
+           Agent + LLM judgment
+              ↓  lib/pipeline (typed HTTP)
+           FastAPI data pipeline
+```
+
+`lib/pipeline/types.ts` is the contract: it matches the Pydantic models and is
+safe to import from client components. `lib/pipeline/client.ts` is marked
+`server-only` so a UI import fails the build. AI-enriched fields (`ai_specs`,
+`ai_score`, …) are attached in `tools.ts` after judgment; they are not part of
+the pipeline response.
+
+The two services deploy independently. Compose waits on `/health` when both are
+started, but `required: false` lets the web container boot without the pipeline.
 
 ---
 

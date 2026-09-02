@@ -171,8 +171,11 @@ SCRAPER_API_TOKEN=some-long-random-string npm run dev:scraper
 
 ## Web app integration
 
-The web app reaches this service via `SCRAPER_API_BASE_URL` in
-`apps/web/.env.local` (default `http://localhost:8000`), server-side only.
+This service is a private data plane. The browser never calls it. The Next.js
+app talks to it only through `apps/web/lib/pipeline/` (typed HTTP client,
+server-side), using `SCRAPER_API_BASE_URL` in `apps/web/.env.local` (default
+`http://localhost:8000`).
+
 `scrapers/reddit.py` and `scrapers/youtube.py` are self-contained routers, each
 with its own model-name sanitization, candidate ranking, parsing paths and
 cache. Both return a structured "no signal" response rather than an error when

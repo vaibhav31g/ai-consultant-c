@@ -42,8 +42,8 @@ Docker: `docker compose up --build` (web depends on the scraper's `/health` chec
 `apps/web/.env.local` (gitignored, generated from `.env.example`):
 
 - `GOOGLE_GENERATIVE_AI_API_KEY` — required for every API route at request time. The production build does **not** need it (routes read it per request, not at module scope), which is why CI builds without a secret.
-- `SCRAPER_API_BASE_URL` — defaults to `http://localhost:8000`. Deliberately **not** `NEXT_PUBLIC_`: since the agent rewrite the browser never calls the scraper, only server-side routes do. `NEXT_PUBLIC_SCRAPER_API_BASE_URL` is still read as a fallback. Both the base URL and the optional token are read through `app/api/scraper-client.ts` — use it rather than reading `process.env` in a new call site.
-- `SCRAPER_API_TOKEN` — optional shared secret; when set, `scraperHeaders()` sends `X-Scraper-Token` and the scraper requires it. Unset on either side = open.
+- `SCRAPER_API_BASE_URL` — defaults to `http://localhost:8000`. Deliberately **not** `NEXT_PUBLIC_`: the browser never calls the pipeline, only server-side routes do. `NEXT_PUBLIC_SCRAPER_API_BASE_URL` is still read as a fallback. Both the base URL and the optional token are read through `apps/web/lib/pipeline/` — use that client rather than reading `process.env` or calling FastAPI URLs from a new call site.
+- `SCRAPER_API_TOKEN` — optional shared secret; when set, the pipeline client sends `X-Scraper-Token` and the scraper requires it. Unset on either side = open.
 - `ENABLE_AGENT_TRACE` — exposes `GET /api/debug/trace` in production. Always available in development.
 
 Scraper-side (all opt-in, see `services/scraper/security.py`): `SCRAPER_API_TOKEN`, `SCRAPER_RATE_LIMIT_REQUESTS` (120), `SCRAPER_RATE_LIMIT_WINDOW_SECONDS` (60), `SCRAPER_ALLOWED_ORIGINS`, `SCRAPER_TRUST_FORWARDED_FOR`. The rate limit is checked before the token so the secret cannot be brute-forced for free; `/health` is exempt from both. The guard middleware is registered **before** `CORSMiddleware` is added so CORS stays outermost.
@@ -59,7 +59,7 @@ A user turn is handled by **one agentic tool-calling loop**, not a fixed pipelin
 `POST /api/agent` (`apps/web/app/api/agent/`) runs `streamText` against `gemini-2.5-flash` with a tool surface and lets the model plan. Files:
 
 - `route.ts` — the streaming endpoint (`createUIMessageStream` + `createUIMessageStreamResponse`).
-- `tools.ts` — tool definitions, per-request session state, scraper calls, the 75/25 review blend.
+- `tools.ts` — tool definitions, per-request session state, pipeline client calls, the 75/25 review blend.
 - `guardrails.ts` — step cap, token budget, per-tool timeouts, dedupe cache, input guards.
 - `prompt.ts` — agent system prompt and context blocks.
 - `requirements.ts` — open-ended constraint model, extraction, hard/soft routing, one-probe state.
