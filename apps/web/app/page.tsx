@@ -23,6 +23,66 @@ type ChatMessage = {
   content: string;
 };
 
+type IconName =
+  | "arrow"
+  | "check"
+  | "close"
+  | "message"
+  | "menu"
+  | "new"
+  | "shield"
+  | "spark"
+  | "spinner";
+
+const STARTER_PROMPTS = [
+  {
+    category: "Workstation",
+    prompt: "Find me a quiet laptop under $1,800 for coding and occasional 3D work",
+  },
+  {
+    category: "Compare",
+    prompt: "Compare the best OLED laptops for travel, battery life, and photo editing",
+  },
+  {
+    category: "Audio",
+    prompt: "Best wireless earbuds under $150 with clear Android call quality",
+  },
+  {
+    category: "Desk setup",
+    prompt: "Recommend a portable monitor for a MacBook and Nintendo Switch",
+  },
+] as const;
+
+const AppIcon = ({ name, size = 16 }: { name: IconName; size?: number }) => {
+  const paths = {
+    arrow: <><path d="M5 12h14" /><path d="m13 6 6 6-6 6" /></>,
+    check: <path d="m5 12 4 4L19 6" />,
+    close: <><path d="m6 6 12 12" /><path d="M18 6 6 18" /></>,
+    message: <path d="M21 15a4 4 0 0 1-4 4H8l-5 3V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4Z" />,
+    menu: <><path d="M4 7h16" /><path d="M4 12h16" /><path d="M4 17h16" /></>,
+    new: <><path d="M12 5v14" /><path d="M5 12h14" /></>,
+    shield: <><path d="M12 22s8-3 8-10V5l-8-3-8 3v7c0 7 8 10 8 10Z" /><path d="m9 12 2 2 4-4" /></>,
+    spark: <path d="m12 3 1.3 4.1a5 5 0 0 0 3.3 3.3L21 12l-4.4 1.6a5 5 0 0 0-3.3 3.3L12 21l-1.3-4.1a5 5 0 0 0-3.3-3.3L3 12l4.4-1.6a5 5 0 0 0 3.3-3.3Z" />,
+    spinner: <><path d="M21 12a9 9 0 1 1-6.2-8.6" /><path d="M21 3v6h-6" /></>,
+  } satisfies Record<IconName, React.ReactNode>;
+
+  return (
+    <svg
+      aria-hidden="true"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      {paths[name]}
+    </svg>
+  );
+};
+
 type YouTubeReviewResponse = {
   has_signal: boolean;
   matched_model?: string | null;
@@ -684,6 +744,7 @@ const buildProductSignalEntries = (
 export default function Home() {
   const [query, setQuery] = useState("");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [isThinking, setIsThinking] = useState(false);
   const [isExtractingKeywords, setIsExtractingKeywords] = useState(false);
   const [isScraping, setIsScraping] = useState(false);
@@ -953,11 +1014,7 @@ export default function Home() {
     replaceAssistantMessage(assistantMessageId, withCommunity);
   };
 
-  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-
-    const userMessage = query.trim();
-
+  const submitMessage = async (userMessage: string) => {
     if (!userMessage || isBusy) {
       return;
     }
@@ -984,205 +1041,272 @@ export default function Home() {
     } catch (err) {
       const message =
         err instanceof Error ? err.message : "Failed to process chat turn.";
-      replaceAssistantMessage(assistantMessageId, `Error: ${message}`);
+      replaceAssistantMessage(
+        assistantMessageId,
+        `**Research couldn’t finish.** ${message} Check the connection and try again.`,
+      );
       setError(message);
     } finally {
       clearBusyFlags();
     }
   };
 
+  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    void submitMessage(query.trim());
+  };
+
   const handleQueryKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key !== "Enter") {
-      return;
-    }
-    if (event.shiftKey) {
-      return;
-    }
-    if (event.nativeEvent.isComposing) {
-      return;
-    }
-    if (isBusy) {
-      return;
-    }
-    if (!query.endsWith("\n")) {
+    if (
+      event.key !== "Enter" ||
+      event.shiftKey ||
+      event.nativeEvent.isComposing ||
+      isBusy
+    ) {
       return;
     }
     event.preventDefault();
-    if (query.trim().length === 0) {
-      return;
-    }
-    event.currentTarget.form?.requestSubmit();
+    if (query.trim()) event.currentTarget.form?.requestSubmit();
+  };
+
+  const handleNewChat = () => {
+    if (isBusy) return;
+    setMessages([]);
+    setQuery("");
+    setError(null);
+    setLastScrapedItems(null);
+    setLastRecommendedItems(null);
+    lastScrapedItemsRef.current = null;
+    lastRecommendedItemsRef.current = null;
+    setIsSidebarOpen(false);
   };
 
   return (
-    <div className="min-h-screen px-4 py-6 sm:px-6 lg:px-8">
-      <main className="mx-auto flex h-[calc(100vh-3rem)] w-full max-w-5xl flex-col overflow-hidden rounded-3xl border border-white/10 bg-slate-950/75 shadow-[0_24px_120px_rgba(2,6,23,0.7)] backdrop-blur">
-        <header className="border-b border-white/10 px-5 py-4 sm:px-6">
-          <div className="flex items-start justify-between gap-4">
-            <div>
-              <p className="text-xs font-medium tracking-[0.18em] text-cyan-300/90 uppercase">
-                AI Tech Consultant
-              </p>
-              <h1 className="mt-1 text-xl font-semibold tracking-tight text-white sm:text-2xl">
-                Find the best tech buy, fast
-              </h1>
-              <p className="mt-2 max-w-2xl text-sm text-slate-300">
-                Chat naturally to refine what you want. I only trigger Amazon scouting when your intent is clearly search-ready.
-              </p>
+    <div className="app-shell">
+      {isSidebarOpen && (
+        <button
+          type="button"
+          className="sidebar-scrim"
+          aria-label="Close navigation"
+          onClick={() => setIsSidebarOpen(false)}
+        />
+      )}
+
+      <aside className={`sidebar${isSidebarOpen ? " open" : ""}`} aria-label="Consultation navigation">
+        <div className="sidebar-inner">
+          <div className="brand-row">
+            <div className="brand-lockup">
+              <div className="brand-mark"><AppIcon name="spark" size={16} /></div>
+              <div>
+                <div className="brand-name">Northstar</div>
+                <div className="brand-note">Buying intelligence</div>
+              </div>
             </div>
-            <div className="hidden rounded-2xl border border-white/10 bg-white/5 px-3 py-2 text-right text-xs text-slate-300 sm:block">
-              <div className="font-medium text-slate-100">Scraper backend</div>
-              <div>FastAPI + Scrapling</div>
+            <button
+              type="button"
+              className="icon-button close-sidebar"
+              aria-label="Close navigation"
+              onClick={() => setIsSidebarOpen(false)}
+            >
+              <AppIcon name="close" />
+            </button>
+          </div>
+
+          <button
+            type="button"
+            className="new-chat-button"
+            onClick={handleNewChat}
+            disabled={isBusy}
+          >
+            <span className="new-chat-main"><AppIcon name="new" /> New consultation</span>
+          </button>
+
+          {messages.length > 0 && (
+            <section className="sidebar-section" aria-labelledby="active-chat-label">
+              <p id="active-chat-label" className="section-label">Open now</p>
+              <div className="conversation-item">
+                <AppIcon name="message" size={14} />
+                <span>{messages.find((message) => message.role === "user")?.content}</span>
+              </div>
+            </section>
+          )}
+
+          <section className="sidebar-section" aria-labelledby="method-label">
+            <p id="method-label" className="section-label">How your answer is built</p>
+            <ol className="method-list">
+              <li className="method-item">
+                <span className="method-dot" />
+                <div><div className="method-title">Understand</div><p className="method-copy">Turn your needs into a clear buying brief.</p></div>
+              </li>
+              <li className="method-item">
+                <span className="method-dot" />
+                <div><div className="method-title">Scout</div><p className="method-copy">Search live listings that fit your limits.</p></div>
+              </li>
+              <li className="method-item">
+                <span className="method-dot" />
+                <div><div className="method-title">Verify</div><p className="method-copy">Cross-check reviewer and owner signals.</p></div>
+              </li>
+            </ol>
+          </section>
+
+          <div className="sidebar-spacer" />
+
+          <div className="source-panel">
+            <div className="source-heading"><AppIcon name="shield" size={14} /> Evidence, not ads</div>
+            <div className="source-grid" aria-label="Research sources">
+              <span className="source-chip">Amazon.ca</span>
+              <span className="source-chip">Reddit</span>
+              <span className="source-chip">YouTube</span>
             </div>
+          </div>
+        </div>
+      </aside>
+
+      <main className="main-panel">
+        <header className="topbar">
+          <div className="topbar-left">
+            <button
+              type="button"
+              className="icon-button mobile-menu"
+              aria-label="Open navigation"
+              onClick={() => setIsSidebarOpen(true)}
+            >
+              <AppIcon name="menu" />
+            </button>
+            <h1 className="page-title">Buying desk <span className="page-context">Independent product research</span></h1>
+          </div>
+          <div className="topbar-status" aria-label="Research tools ready">
+            <span className="status-dot" />
+            <span>Research tools ready</span>
           </div>
         </header>
 
-        <section className="flex-1 overflow-y-auto px-4 py-4 sm:px-6">
+        <section className="chat-scroll" aria-label="Conversation" aria-live="polite">
           {messages.length === 0 ? (
-            <div className="grid h-full place-items-center">
-              <div className="max-w-xl rounded-2xl border border-white/10 bg-white/5 p-6 text-left shadow-inner shadow-black/20">
-                <p className="text-sm font-medium text-cyan-300">Starter prompts</p>
-                <ul className="mt-3 space-y-2 text-sm text-slate-200">
-                  <li>Best wireless earbuds under $150 for Android calls</li>
-                  <li>Portable monitor for MacBook + Nintendo Switch</li>
-                  <li>Budget mechanical keyboard for coding, quiet switches</li>
-                </ul>
+            <div className="empty-state">
+              <div className="empty-content">
+                <div className="hero-kicker">Your independent buying guide</div>
+                <h2 className="hero-title">What are we <em>shopping for?</em></h2>
+                <p className="hero-copy">
+                  Tell me what you need, what matters, and where you refuse to compromise.
+                  I’ll turn it into a shortlist backed by real listings and real-world reviews.
+                </p>
+                <div className="prompt-grid">
+                  {STARTER_PROMPTS.map((starter) => (
+                    <button
+                      key={starter.category}
+                      type="button"
+                      className="prompt-card"
+                      disabled={isBusy}
+                      onClick={() => void submitMessage(starter.prompt)}
+                    >
+                      <span>
+                        <span className="prompt-category">{starter.category}</span>
+                        <span className="prompt-text">{starter.prompt}</span>
+                      </span>
+                      <span className="prompt-arrow"><AppIcon name="arrow" size={13} /></span>
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
           ) : (
-            <div className="space-y-4">
-              {messages.map((message) => (
-                <article
-                  key={message.id}
-                  className={`max-w-3xl rounded-2xl border px-4 py-3 shadow-sm ${
-                    message.role === "user"
-                      ? "ml-auto border-cyan-300/20 bg-cyan-300/10 text-cyan-50"
-                      : "border-white/10 bg-white/5 text-slate-100"
-                  }`}
-                >
-                  <p className="mb-2 text-[11px] font-semibold tracking-[0.14em] text-slate-300 uppercase">
-                    {message.role === "user" ? "You" : "Consultant"}
-                  </p>
-                  <div className="text-sm leading-6 [&_a]:text-cyan-300 [&_a]:underline [&_a]:hover:text-cyan-200 [&_a]:break-all">
-                    {message.content ? (
-                      message.role === "assistant" ? (
-                        <ReactMarkdown
-                          components={{
-                            a: ({ href, children }) => (
-                              <a
-                                href={href}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                              >
-                                {children}
-                              </a>
-                            ),
-                          }}
-                        >
-                          {message.content.replace(
-                            /\[View on Amazon\]\s*:?\s*\(\s*(https:\/\/amazon\.ca\/dp\/[A-Z0-9]+)\s*\)/g,
-                            "[View on Amazon]($1)",
-                          )}
-                        </ReactMarkdown>
+            <div className="message-list">
+              {messages.map((message, index) =>
+                message.role === "user" ? (
+                  <article key={message.id} className="message-row user">
+                    <div className="user-bubble whitespace-pre-wrap">{message.content}</div>
+                  </article>
+                ) : (
+                  <article key={message.id} className="message-row assistant">
+                    <div className="assistant-mark"><AppIcon name="spark" size={14} /></div>
+                    <div className="message-body">
+                      <div className="message-meta">
+                        <span className="ai-label">Northstar</span>
+                        {lastScrapedItems && index === messages.length - 1 && message.content && (
+                          <span className="verified-label"><AppIcon name="check" size={11} /> Research checked</span>
+                        )}
+                      </div>
+                      {message.content ? (
+                        <div className="assistant-response">
+                          <ReactMarkdown
+                            components={{
+                              a: ({ href, children }) => (
+                                <a href={href} target="_blank" rel="noopener noreferrer">
+                                  {children}
+                                </a>
+                              ),
+                            }}
+                          >
+                            {message.content.replace(
+                              /\[View on Amazon\]\s*:?\s*\(\s*(https:\/\/amazon\.ca\/dp\/[A-Z0-9]+)\s*\)/g,
+                              "[View on Amazon]($1)",
+                            )}
+                          </ReactMarkdown>
+                        </div>
                       ) : (
-                        <span className="whitespace-pre-wrap">{message.content}</span>
-                      )
-                    ) : (
-                      <span className="inline-flex items-center gap-2 text-slate-400">
-                        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-cyan-300" />
-                        Thinking...
-                      </span>
-                    )}
-                  </div>
-                </article>
-              ))}
-            </div>
-          )}
-
-          {(isThinking ||
-            isExtractingKeywords ||
-            isScraping ||
-            isConsulting ||
-            error ||
-            lastScrapedItems) && (
-            <div className="mt-5 space-y-3">
-              {isThinking && !isExtractingKeywords && !isScraping && !isConsulting && (
-                <div className="inline-flex items-center gap-3 rounded-full border border-cyan-300/20 bg-cyan-300/10 px-4 py-2 text-sm text-cyan-50">
-                  <span className="h-2 w-2 animate-pulse rounded-full bg-cyan-300" />
-                  {agentActivity ?? "Thinking..."}
-                </div>
-              )}
-
-              {isExtractingKeywords && (
-                <div className="inline-flex items-center gap-3 rounded-full border border-violet-300/20 bg-violet-300/10 px-4 py-2 text-sm text-violet-100">
-                  <span className="h-2 w-2 animate-pulse rounded-full bg-violet-300" />
-                  {agentActivity ?? "Extracting search keywords..."}
-                </div>
-              )}
-
-              {isScraping && (
-                <div className="inline-flex items-center gap-3 rounded-full border border-amber-300/20 bg-amber-300/10 px-4 py-2 text-sm text-amber-100">
-                  <span className="h-2 w-2 animate-pulse rounded-full bg-amber-300" />
-                  {agentActivity ?? "Scouting deals..."}
-                </div>
-              )}
-
-              {isConsulting && !isScraping && (
-                <div className="inline-flex items-center gap-3 rounded-full border border-cyan-300/20 bg-cyan-300/10 px-4 py-2 text-sm text-cyan-50">
-                  <span className="h-2 w-2 animate-pulse rounded-full bg-cyan-300" />
-                  {agentActivity ?? "Analyzing product matches..."}
-                </div>
+                        <div className="thinking-card" role="status">
+                          <div className="thinking-rail"><span className="thinking-pulse" /></div>
+                          <div>
+                            <p className="thinking-title">Building your answer</p>
+                            <p className="thinking-copy">
+                              {agentActivity ?? "Reading the brief and planning the next step…"}
+                            </p>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </article>
+                ),
               )}
 
               {lastScrapedItems && !isScraping && (
-                <div className="text-xs text-slate-400">
-                  Found {lastScrapedItems.length} matching product
-                  {lastScrapedItems.length === 1 ? "" : "s"}.
+                <div className="result-note">
+                  <AppIcon name="check" size={11} />
+                  {lastScrapedItems.length} matching product{lastScrapedItems.length === 1 ? "" : "s"} reviewed
                 </div>
               )}
 
-              {error && (
-                <div className="rounded-xl border border-rose-300/20 bg-rose-300/10 px-4 py-3 text-sm text-rose-100">
-                  {error}
-                </div>
-              )}
+              <div ref={scrollAnchorRef} />
             </div>
           )}
-
-          <div ref={scrollAnchorRef} />
         </section>
 
-        <footer className="border-t border-white/10 bg-slate-950/80 px-4 py-4 sm:px-6">
-          <form onSubmit={handleSubmit} className="space-y-3">
-            <label htmlFor="tech-query" className="sr-only">
-              Ask the consultant what to buy
-            </label>
-            <div className="flex flex-col gap-3 rounded-2xl border border-white/10 bg-white/5 p-3 shadow-inner shadow-black/20 sm:flex-row sm:items-end">
-              <textarea
-                id="tech-query"
-                name="query"
-                value={query}
-                onChange={(event) => setQuery(event.target.value)}
-                onKeyDown={handleQueryKeyDown}
-                placeholder="Ask for the best laptop, headphones, SSD, monitor..."
-                rows={3}
-                disabled={isBusy}
-                className="min-h-[92px] flex-1 resize-none rounded-xl border border-white/10 bg-slate-900/80 px-4 py-3 text-sm text-white outline-none ring-0 placeholder:text-slate-500 focus:border-cyan-300/40"
-              />
-              <button
-                type="submit"
-                disabled={isBusy || query.trim().length === 0}
-                className="inline-flex h-12 items-center justify-center rounded-xl bg-gradient-to-r from-cyan-300 to-emerald-300 px-5 text-sm font-semibold text-slate-950 transition hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-50 sm:min-w-40"
-              >
-                {isBusy ? "Working..." : "Send"}
-              </button>
+        <div className="composer-dock">
+          <form onSubmit={handleSubmit} className="composer-form">
+            <label htmlFor="tech-query" className="sr-only">Ask Northstar what to buy</label>
+            <div className="composer">
+              <div className="composer-main">
+                <textarea
+                  id="tech-query"
+                  name="query"
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                  onKeyDown={handleQueryKeyDown}
+                  placeholder="Describe what you need and what matters most…"
+                  rows={2}
+                  disabled={isBusy}
+                />
+                <button
+                  type="submit"
+                  className={`send-button${isBusy ? " is-busy" : ""}`}
+                  disabled={isBusy || query.trim().length === 0}
+                  aria-label={isBusy ? "Research in progress" : "Send message"}
+                >
+                  <AppIcon name={isBusy ? "spinner" : "arrow"} size={17} />
+                </button>
+              </div>
+              <div className="composer-foot">
+                <div className="composer-sources" aria-label="Available research sources">
+                  <span className="composer-source">Amazon</span>
+                  <span className="composer-source">Reddit</span>
+                  <span className="composer-source">YouTube</span>
+                </div>
+                <span className="composer-hint">Enter to send · Shift + Enter for a new line</span>
+              </div>
             </div>
-            <p className="text-xs text-slate-500">
-              Press Enter twice to send (or use Send). Shift+Enter adds a line without sending.
-              The chat talks only to this app; product search runs on a separate data service.
-            </p>
           </form>
-        </footer>
+        </div>
       </main>
     </div>
   );
