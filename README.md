@@ -12,12 +12,9 @@ Two deployable pieces, one monorepo:
 | `apps/web` | Next.js 16 (App Router), React 19, Tailwind v4, Vercel AI SDK | Chat UI and the agent loop. Every LLM call in the system happens here. |
 | `services/scraper` | FastAPI, httpx, Scrapling, BeautifulSoup | Scrapes Amazon.ca search and detail pages, Reddit threads, and YouTube transcripts. **No LLM calls at all.** |
 
-> **Status / honesty note.** This is a personal project. It needs your own Google
-> AI API key to do anything: with no key the agent route returns 500 and the two
-> AI judgment layers fall back to their deterministic paths. The performance and
-> quality claims you would normally expect in a README are absent from this one
-> on purpose — nothing here has been benchmarked, and I am not going to invent
-> numbers.
+> **Setup note.** The chat needs your own Google AI API key. Without one, the
+> agent route returns 500 and the two AI judgment layers fall back to their
+> deterministic paths.
 
 ---
 
